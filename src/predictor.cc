@@ -126,7 +126,9 @@ void Predictor::OnSelect(Context* ctx) {
 }
 
 void Predictor::OnDelete(Context* ctx) {
-  if (!predict_engine_ || !ctx || !ctx->get_option("prediction")) {
+  if (!predict_engine_ || !ctx || !ctx->get_option("prediction") ||
+      ctx->composition().empty() ||
+      !ctx->composition().back().HasTag("prediction")) {
     return;
   }
   awaiting_trigger_after_limit_ = false;
