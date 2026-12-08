@@ -132,10 +132,9 @@ static bool DecodePredictions(const string& value,
     msgpack::unpack(unpacked, value.data(), value.size());
     unpacked.get().convert(*predict);
     return true;
-  } catch (const std::exception& ex) {
-    // 解码失败，尝试旧格式
   } catch (...) {
-    // 解码失败，尝试旧格式
+    // 丢弃部分解码结果，再尝试旧格式。
+    predict->clear();
   }
 
   // 尝试解码为旧格式（2 字段）msgpack
@@ -153,10 +152,9 @@ static bool DecodePredictions(const string& value,
     if (!predict->empty()) {
       return true;
     }
-  } catch (const std::exception& ex) {
-    // 解码失败，尝试文本格式
   } catch (...) {
-    // 解码失败，尝试文本格式
+    // 丢弃部分解码结果，再尝试文本格式。
+    predict->clear();
   }
 
   // 最后尝试旧的文本格式

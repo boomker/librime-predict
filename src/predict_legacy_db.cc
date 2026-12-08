@@ -50,8 +50,8 @@ bool LegacyPredictDb::Load() {
 
   loaded_ = false;
   metadata_ = nullptr;
-  key_trie_.reset(new Darts::DoubleArray);
-  value_trie_.reset(new StringTable);
+  key_trie_ = std::make_unique<Darts::DoubleArray>();
+  value_trie_ = std::make_unique<StringTable>();
 
   if (!OpenReadOnly()) {
     return false;
@@ -90,7 +90,13 @@ bool LegacyPredictDb::Save() {
 int LegacyPredictDb::WriteCandidates(
     const vector<predict_legacy::RawEntry>& candidates,
     const table::Entry* entry) {
+  if (!entry || candidates.empty()) {
+    return -1;
+  }
   auto* array = CreateArray<table::Entry>(candidates.size());
+  if (!array) {
+    return -1;
+  }
   auto* next = array->begin();
   for (size_t i = 0; i < candidates.size(); ++i) {
     *next++ = *entry++;
@@ -104,6 +110,9 @@ bool LegacyPredictDb::Build(const predict_legacy::RawData& data) {
   size_t entry_count = 0;
   for (const auto& kv : data) {
     entry_count += kv.second.size();
+  }
+  if (entry_count == 0) {
+    return false;
   }
 
   StringTableBuilder string_table;
@@ -134,19 +143,22 @@ bool LegacyPredictDb::Build(const predict_legacy::RawData& data) {
     return false;
   }
 
-  const table::Entry* available_entries =
-      entries.empty() ? nullptr : &entries[0];
+  const table::Entry* available_entries = entries.data();
   vector<int> values;
   values.reserve(data_size);
   for (const auto& kv : data) {
     if (kv.second.empty()) {
       continue;
     }
-    values.push_back(WriteCandidates(kv.second, available_entries));
+    const int offset = WriteCandidates(kv.second, available_entries);
+    if (offset < 0) {
+      return false;
+    }
+    values.push_back(offset);
     available_entries += kv.second.size();
   }
 
-  if (0 != key_trie_->build(data_size, keys.data(), nullptr, values.data())) {
+  if (0 != key_trie_->build(keys.size(), keys.data(), nullptr, values.data())) {
     return false;
   }
 
