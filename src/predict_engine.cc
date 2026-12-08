@@ -1,10 +1,14 @@
 #include "predict_engine.h"
 
+#include "predict_defaults.h"
+
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <ctime>
 #include <fstream>
 #include <vector>
+#include <leveldb/write_batch.h>
 #include <utf8.h>
 #include <boost/algorithm/string.hpp>
 #include <rime_api.h>
@@ -36,7 +40,6 @@ constexpr char kDefaultScene[] = "general";
 enum class ContextSnapshotType {
   kSceneQuery,
   kContextChain,
-  kSceneContextChain,
 };
 
 struct ContextSnapshotEntry {
@@ -55,6 +58,7 @@ struct RankedLearningCandidate {
   string word;
   int commits = 0;
   uint64_t tick = 0;
+  int specificity = 0;
 };
 
 static bool ReadDbTextValue(leveldb::DB* db,
@@ -63,14 +67,33 @@ static bool ReadDbTextValue(leveldb::DB* db,
                             string* value);
 static void SortPredictions(std::vector<Prediction>& predict);
 
-static bool ContainsAny(const string& text,
-                        std::initializer_list<const char*> keywords) {
-  for (const char* keyword : keywords) {
-    if (text.find(keyword) != string::npos) {
-      return true;
-    }
+// Merge complete events, never a timestamp from one event with the deletion
+// state from another. Equal timestamps conservatively retain a deletion.
+static bool PreferPrediction(const Prediction& incoming,
+                             const Prediction& current) {
+  if (incoming.tick != current.tick)
+    return incoming.tick > current.tick;
+  if ((incoming.commits < 0) != (current.commits < 0))
+    return incoming.commits < 0;
+  if (incoming.commits != current.commits)
+    return incoming.commits > current.commits;
+  if (incoming.dee != current.dee)
+    return incoming.dee > current.dee;
+  return incoming.count > current.count;
+}
+
+static void NormalizePredictions(vector<Prediction>* predictions) {
+  map<string, Prediction> unique;
+  for (const auto& prediction : *predictions) {
+    auto found = unique.find(prediction.word);
+    if (found == unique.end())
+      unique.emplace(prediction.word, prediction);
+    else if (PreferPrediction(prediction, found->second))
+      found->second = prediction;
   }
-  return false;
+  predictions->clear();
+  for (auto& item : unique)
+    predictions->push_back(std::move(item.second));
 }
 
 static string ToLowerCopy(string text) {
@@ -79,16 +102,7 @@ static string ToLowerCopy(string text) {
   return text;
 }
 
-static bool LooksLikeProgramming(const string& text) {
-  string lower = ToLowerCopy(text);
-  if (ContainsAny(lower, {"::",       "->",      "()",      "{}",      "[]",
-                          "#include", "null",    "nullptr", "todo",    "fixme",
-                          "return",   "const ",  "class ",  "struct ", "bool ",
-                          "int ",     "string ", "vector<", "map<",    "if (",
-                          "for (",    "while (", "json",    "api",     "sql",
-                          "http",     "cpp",     "python"})) {
-    return true;
-  }
+static bool LooksLikeAsciiCode(const string& text) {
   size_t ascii_count = 0;
   for (unsigned char ch : text) {
     if (std::isalnum(ch) || ch == '_' || ch == '/' || ch == '.') {
@@ -98,17 +112,11 @@ static bool LooksLikeProgramming(const string& text) {
   return ascii_count >= 6 && ascii_count * 2 >= text.size();
 }
 
-static bool LooksLikeOffice(const string& text) {
-  return ContainsAny(
-      text, {"会议", "审批", "请查收", "附件", "邮件", "汇报", "方案", "计划",
-             "进度", "排期", "合同", "报表", "客户", "确认一下", "尽快处理",
-             "知悉", "烦请", "辛苦了"});
-}
-
-static bool LooksLikeChat(const string& text) {
-  return ContainsAny(text, {"哈哈", "晚安", "早安", "在吗", "收到啦", "么么哒",
-                            "谢谢你", "想你", "吃饭", "睡觉", "周末", "好呀",
-                            "表情", "开心", "哭", "呀", "呢", "嘛", "吧"});
+static bool IsSafeSceneName(const string& scene) {
+  return !scene.empty() &&
+         std::none_of(scene.begin(), scene.end(), [](unsigned char ch) {
+           return ch == '|' || ch < 0x20 || ch == 0x7f || std::isspace(ch);
+         });
 }
 
 static bool DecodePredictions(const string& value,
@@ -201,6 +209,156 @@ static bool IsChineseCodePoint(uint32_t code_point) {
          (code_point >= 0x30000 && code_point <= 0x3134F);    // CJK Ext G
 }
 
+struct TextCodePoint {
+  uint32_t value;
+  string text;
+};
+
+static vector<TextCodePoint> DecodeTextCodePoints(const string& text) {
+  vector<TextCodePoint> result;
+  const char* current = text.data();
+  const char* end = current + text.size();
+  try {
+    while (current < end) {
+      const char* begin = current;
+      const uint32_t value = utf8::next(current, end);
+      result.push_back({value, string(begin, current)});
+    }
+  } catch (const utf8::exception&) {
+    return {};
+  }
+  return result;
+}
+
+static bool IsAsciiWordCodePoint(uint32_t code_point) {
+  return code_point < 128 &&
+         std::isalnum(static_cast<unsigned char>(code_point));
+}
+
+static bool IsAsciiWhitespace(uint32_t code_point) {
+  return code_point < 128 &&
+         std::isspace(static_cast<unsigned char>(code_point));
+}
+
+static bool HasMixedAsciiAndChinese(const vector<TextCodePoint>& code_points) {
+  bool has_ascii_letter = false;
+  bool has_chinese = false;
+  for (const auto& code_point : code_points) {
+    has_ascii_letter = has_ascii_letter ||
+                       (code_point.value >= 'A' && code_point.value <= 'Z') ||
+                       (code_point.value >= 'a' && code_point.value <= 'z');
+    has_chinese = has_chinese || IsChineseCodePoint(code_point.value);
+  }
+  return has_ascii_letter && has_chinese;
+}
+
+static string CompactMixedScriptBoundarySpaces(
+    const vector<TextCodePoint>& code_points) {
+  string result;
+  for (size_t i = 0; i < code_points.size();) {
+    if (!IsAsciiWhitespace(code_points[i].value)) {
+      result += code_points[i++].text;
+      continue;
+    }
+    size_t end = i;
+    while (end < code_points.size() &&
+           IsAsciiWhitespace(code_points[end].value)) {
+      ++end;
+    }
+    const bool mixed_script_boundary =
+        i > 0 && end < code_points.size() &&
+        ((IsAsciiWordCodePoint(code_points[i - 1].value) &&
+          IsChineseCodePoint(code_points[end].value)) ||
+         (IsChineseCodePoint(code_points[i - 1].value) &&
+          IsAsciiWordCodePoint(code_points[end].value)));
+    if (!mixed_script_boundary) {
+      for (; i < end; ++i) {
+        result += code_points[i].text;
+      }
+    } else {
+      i = end;
+    }
+  }
+  return result;
+}
+
+static string SeparateMixedScriptBoundarySpaces(
+    const vector<TextCodePoint>& code_points) {
+  string result;
+  for (size_t i = 0; i < code_points.size(); ++i) {
+    if (i > 0 && ((IsAsciiWordCodePoint(code_points[i - 1].value) &&
+                   IsChineseCodePoint(code_points[i].value)) ||
+                  (IsChineseCodePoint(code_points[i - 1].value) &&
+                   IsAsciiWordCodePoint(code_points[i].value)))) {
+      result.push_back(' ');
+    }
+    result += code_points[i].text;
+  }
+  return result;
+}
+
+enum class AsciiCase { kLower, kUpper, kTitle };
+
+static string ChangeAsciiCase(const vector<TextCodePoint>& code_points,
+                              AsciiCase ascii_case) {
+  string result;
+  bool capitalize_next = true;
+  for (const auto& code_point : code_points) {
+    uint32_t value = code_point.value;
+    if (value >= 'A' && value <= 'Z') {
+      value += 'a' - 'A';
+    }
+    if (value >= 'a' && value <= 'z') {
+      if (ascii_case == AsciiCase::kUpper ||
+          (ascii_case == AsciiCase::kTitle && capitalize_next)) {
+        value -= 'a' - 'A';
+      }
+      result.push_back(static_cast<char>(value));
+      capitalize_next = false;
+      continue;
+    }
+    result += code_point.text;
+    if (IsChineseCodePoint(value) || IsAsciiWhitespace(value) ||
+        (value < 128 && std::ispunct(static_cast<unsigned char>(value)))) {
+      capitalize_next = true;
+    }
+  }
+  return result;
+}
+
+static vector<string> BuildEquivalentTextQueries(
+    const vector<string>& text_queries) {
+  vector<string> result;
+  set<string> seen;
+  for (const auto& query : text_queries) {
+    if (seen.insert(query).second) {
+      result.push_back(query);
+    }
+    const auto code_points = DecodeTextCodePoints(query);
+    if (!HasMixedAsciiAndChinese(code_points)) {
+      continue;
+    }
+    const string compact = CompactMixedScriptBoundarySpaces(code_points);
+    vector<string> forms = {
+        query, compact,
+        SeparateMixedScriptBoundarySpaces(DecodeTextCodePoints(compact))};
+    for (const auto& form : forms) {
+      if (seen.insert(form).second) {
+        result.push_back(form);
+      }
+      const auto form_code_points = DecodeTextCodePoints(form);
+      for (const auto ascii_case :
+           {AsciiCase::kLower, AsciiCase::kUpper, AsciiCase::kTitle}) {
+        const string variant = ChangeAsciiCase(form_code_points, ascii_case);
+        if (seen.insert(variant).second) {
+          result.push_back(variant);
+        }
+      }
+    }
+  }
+  return result;
+}
+
 static bool IsChinesePunctuationCodePoint(uint32_t code_point) {
   return (code_point >= 0x3000 && code_point <= 0x303F) ||
          (code_point >= 0xFF01 && code_point <= 0xFF0F) ||
@@ -277,8 +435,6 @@ static const char* ContextSnapshotTypeName(ContextSnapshotType type) {
       return "scene_query";
     case ContextSnapshotType::kContextChain:
       return "context_chain";
-    case ContextSnapshotType::kSceneContextChain:
-      return "scene_context_chain";
   }
   return "scene_query";
 }
@@ -292,15 +448,61 @@ static bool ParseContextSnapshotType(const string& type,
     *result = ContextSnapshotType::kSceneQuery;
     return true;
   }
-  if (type == "context_chain") {
+  if (type == "context_chain" || type == "scene_context_chain") {
     *result = ContextSnapshotType::kContextChain;
     return true;
   }
-  if (type == "scene_context_chain") {
-    *result = ContextSnapshotType::kSceneContextChain;
-    return true;
-  }
   return false;
+}
+
+static bool DecodeCompactContextText(string* text) {
+  if (!text || text->empty()) {
+    return false;
+  }
+  if (text->front() == '"') {
+    if (text->size() < 2 || text->back() != '"') {
+      return false;
+    }
+    *text = text->substr(1, text->size() - 2);
+  }
+  return IsContextSnapshotSafeText(*text);
+}
+
+static bool ParseCompactContextSnapshot(const string& text,
+                                        ContextSnapshotEntry* entry) {
+  const size_t colon = text.find(':');
+  if (!entry || colon == string::npos ||
+      !ParseContextSnapshotType(text.substr(0, colon), &entry->type) ||
+      entry->type == ContextSnapshotType::kSceneQuery) {
+    return false;
+  }
+
+  size_t pos = colon + 1;
+  while (pos < text.size() && text[pos] == '(') {
+    const size_t end = text.find(')', pos + 1);
+    if (end == string::npos) {
+      return false;
+    }
+    string item = text.substr(pos + 1, end - pos - 1);
+    if (!DecodeCompactContextText(&item)) {
+      return false;
+    }
+    entry->context_chain.push_back(item);
+    pos = end + 1;
+    if (text.compare(pos, 2, ".(") != 0) {
+      break;
+    }
+    ++pos;
+  }
+  const string word_prefix = "=word:(";
+  if (entry->context_chain.empty() ||
+      text.compare(pos, word_prefix.size(), word_prefix) != 0 ||
+      text.back() != ')') {
+    return false;
+  }
+  pos += word_prefix.size();
+  entry->word = text.substr(pos, text.size() - pos - 1);
+  return DecodeCompactContextText(&entry->word);
 }
 
 static bool SplitScenePayload(const string& payload,
@@ -339,7 +541,7 @@ static bool ParseContextSnapshotKey(const string& key,
   if (!entry) {
     return false;
   }
-  entry->scene.clear();
+  entry->scene = kDefaultScene;
   entry->query.clear();
   entry->context_chain.clear();
   if (boost::algorithm::starts_with(key, kSceneKeyPrefix)) {
@@ -351,7 +553,7 @@ static bool ParseContextSnapshotKey(const string& key,
     }
     entry->scene = scene;
     if (boost::algorithm::starts_with(nested_key, kChainKeyPrefix)) {
-      entry->type = ContextSnapshotType::kSceneContextChain;
+      entry->type = ContextSnapshotType::kContextChain;
       return SplitContextChainPayload(
           nested_key.substr(sizeof(kChainKeyPrefix) - 1),
           &entry->context_chain);
@@ -376,13 +578,12 @@ static bool WriteSnapshotHeader(leveldb::DB* db,
     return false;
   }
   string db_name = snapshot_file.stem().u8string();
-  string db_type = "userdb";
+  string db_type = "predictdb";
   string rime_version = RIME_VERSION;
   string tick = std::to_string(static_cast<uint64_t>(std::time(nullptr)));
   string user_id = snapshot_file.parent_path().filename().u8string();
 
   ReadDbTextValue(db, "\x01/db_name", db_name, &db_name);
-  ReadDbTextValue(db, "\x01/db_type", db_type, &db_type);
   ReadDbTextValue(db, "\x01/rime_version", rime_version, &rime_version);
   ReadDbTextValue(db, "\x01/user_id", user_id, &user_id);
 
@@ -474,13 +675,13 @@ static bool UpsertRestoredPrediction(leveldb::DB* db,
     predict.clear();
   }
 
+  NormalizePredictions(&predict);
   bool found = false;
   for (auto& p : predict) {
     if (p.word == word) {
-      p.count = std::max(p.count, count);
-      p.commits = std::max(p.commits, commits);
-      p.dee = std::max(p.dee, dee);
-      p.tick = std::max(p.tick, tick);
+      Prediction incoming{word, count, commits, dee, tick};
+      if (PreferPrediction(incoming, p))
+        p = std::move(incoming);
       found = true;
       break;
     }
@@ -559,7 +760,13 @@ static bool IsBetterRankedLearningCandidate(
   if (lhs.tick != rhs.tick) {
     return lhs.tick > rhs.tick;
   }
-  return lhs.commits > rhs.commits;
+  if (lhs.specificity != rhs.specificity) {
+    return lhs.specificity > rhs.specificity;
+  }
+  if (lhs.commits != rhs.commits) {
+    return lhs.commits > rhs.commits;
+  }
+  return lhs.word < rhs.word;
 }
 
 static void SortPredictions(std::vector<Prediction>& predict) {
@@ -616,7 +823,9 @@ PredictEngine::PredictEngine(an<PredictDb> level_db,
                              bool enable_rule_prediction,
                              bool enable_scene_learning,
                              int max_context_commits,
-                             UserRulePriority user_rule_priority)
+                             UserRulePriority user_rule_priority,
+                             int recent_learning_seconds,
+                             Config* scene_config)
     : level_db_(level_db),
       fallback_db_(fallback_db),
       rule_engine_(rule_engine),
@@ -627,7 +836,10 @@ PredictEngine::PredictEngine(an<PredictDb> level_db,
       enable_rule_prediction_(enable_rule_prediction),
       enable_scene_learning_(enable_scene_learning),
       max_context_commits_(std::max(1, max_context_commits)),
-      user_rule_priority_(user_rule_priority) {}
+      user_rule_priority_(user_rule_priority),
+      recent_learning_seconds_(std::max(0, recent_learning_seconds)) {
+  ConfigureScenes(scene_config);
+}
 
 PredictEngine::~PredictEngine() {}
 
@@ -639,140 +851,148 @@ bool PredictEngine::Predict(Context* ctx, const string& context_query) {
   vector<string> rule_candidates;
   vector<string> user_rule_candidates;
   vector<string> all_learned_candidates;
-  vector<string> top_contextual_candidates;
+  vector<string> recent_learned_candidates;
   vector<string> merged;
-  set<string> seen_all_learned;
   set<string> seen;
+
+  const auto base_text_queries = BuildTextQueries(ctx, context_query);
+  const auto text_queries = BuildEquivalentTextQueries(base_text_queries);
+  set<string> joined_query_keys;
+  if (base_text_queries.size() > 1) {
+    const auto joined_query_variants =
+        BuildEquivalentTextQueries({base_text_queries.front()});
+    joined_query_keys.insert(joined_query_variants.begin(),
+                             joined_query_variants.end());
+  }
+  if (enable_rule_prediction_ && rule_engine_) {
+    for (const auto& query : text_queries) {
+      auto calendar_candidates = rule_engine_->MatchCalendar(query);
+      if (!calendar_candidates.empty()) {
+        // A date answer must not inherit yesterday's weekday or solar term
+        // from learning, static fallback, or a cached phrase rule.
+        candidates_ = std::move(calendar_candidates);
+        return true;
+      }
+    }
+  }
+  const string scene = DetectScene(ctx);
+  const auto lookup_keys = BuildLookupKeys(ctx, context_query);
+  map<string, vector<Prediction>> predictions_by_key;
+  if (level_db_) {
+    for (const auto& key : lookup_keys) {
+      vector<Prediction> predictions;
+      level_db_->LookupPredictions(key, &predictions);
+      // Unscoped records from older databases are aliases of general records.
+      const string scoped_key = boost::starts_with(key, kSceneKeyPrefix)
+                                    ? key
+                                    : BuildSceneKey(kDefaultScene, key);
+      auto& merged_predictions = predictions_by_key[scoped_key];
+      merged_predictions.insert(merged_predictions.end(), predictions.begin(),
+                                predictions.end());
+    }
+  }
+  map<string, Prediction> scene_events;
+  map<string, Prediction> general_events;
+  for (auto& item : predictions_by_key) {
+    NormalizePredictions(&item.second);
+    const bool own_scene =
+        scene != kDefaultScene &&
+        boost::starts_with(item.first, BuildSceneKey(scene, ""));
+    auto& events = own_scene ? scene_events : general_events;
+    for (const auto& prediction : item.second) {
+      auto found = events.find(prediction.word);
+      if (found == events.end() ||
+          PreferPrediction(prediction, found->second)) {
+        events[prediction.word] = prediction;
+      }
+    }
+  }
+  for (const auto& item : general_events) {
+    const auto own = scene_events.find(item.first);
+    if (item.second.commits < 0 &&
+        (own == scene_events.end() || own->second.commits <= 0)) {
+      seen.insert(item.first);
+    }
+  }
+  for (const auto& item : scene_events) {
+    if (item.second.commits < 0) {
+      seen.insert(item.first);
+    }
+  }
 
   // Collect rule-based candidates first
   if (enable_rule_prediction_ && rule_engine_) {
-    const string rule_scene = DetectScene(ctx);
-    user_rule_candidates =
-        rule_engine_->Match(context_query, rule_scene, /*user_only=*/true);
-    rule_candidates = rule_engine_->Match(context_query, rule_scene);
+    set<string> seen_user_rules;
+    set<string> seen_rules;
+    for (const auto& query : text_queries) {
+      AppendCandidates(rule_engine_->Match(query, scene, /*user_only=*/true),
+                       &user_rule_candidates, &seen_user_rules);
+      AppendCandidates(rule_engine_->Match(query, scene), &rule_candidates,
+                       &seen_rules);
+    }
   }
 
-  string best_recent_query_candidate;
-  int best_recent_query_commits = -1;
-  uint64_t best_recent_query_tick = 0;
-  std::map<string, RankedLearningCandidate> contextual_candidate_scores;
+  std::map<string, RankedLearningCandidate> candidate_scores;
   if (level_db_) {
     const uint64_t now = static_cast<uint64_t>(std::time(nullptr));
-    const string scene = DetectScene(ctx);
-    vector<std::pair<string, bool>> lookup_keys;
-    vector<string> recent = CollectRecentCommits(ctx, max_context_commits_);
-    if (recent.size() >= 2) {
-      vector<string> context_chain = {recent[recent.size() - 2], recent.back()};
-      const string context_chain_key = BuildChainKey(context_chain);
-      lookup_keys.emplace_back(BuildSceneKey(scene, context_chain_key), true);
-      lookup_keys.emplace_back(context_chain_key, true);
+    for (const auto& item : predictions_by_key) {
+      string key_scene;
+      string nested_key;
+      if (!SplitScenePayload(item.first.substr(sizeof(kSceneKeyPrefix) - 1),
+                             &key_scene, &nested_key)) {
+        continue;
+      }
+      const bool own_scene = scene != kDefaultScene && key_scene == scene;
+      const bool is_contextual =
+          boost::starts_with(nested_key, kChainKeyPrefix) ||
+          joined_query_keys.count(nested_key) > 0;
+      const int specificity = (is_contextual ? 2 : 0) + (own_scene ? 1 : 0);
+      const auto& events = own_scene ? scene_events : general_events;
+      for (const auto& prediction : item.second) {
+        if (prediction.commits <= 0 || seen.count(prediction.word)) {
+          continue;
+        }
+        const auto event = events.find(prediction.word);
+        if (event != events.end() && event->second.commits < 0) {
+          continue;
+        }
+        RankedLearningCandidate candidate = {
+            prediction.word, prediction.commits, prediction.tick, specificity};
+        auto found = candidate_scores.find(prediction.word);
+        if (found == candidate_scores.end() ||
+            IsBetterRankedLearningCandidate(candidate, found->second)) {
+          candidate_scores[prediction.word] = candidate;
+        }
+      }
     }
-    lookup_keys.emplace_back(BuildSceneKey(scene, context_query), false);
-    lookup_keys.emplace_back(context_query, false);
-
-    for (const auto& lookup_key : lookup_keys) {
-      const string& key = lookup_key.first;
-      const bool is_contextual = lookup_key.second;
-      std::vector<Prediction> predictions;
-      if (!level_db_->LookupPredictions(key, &predictions)) {
-        continue;
-      }
-      vector<string> learned_candidates;
-      for (const auto& prediction : predictions) {
-        if (prediction.commits <= 0) {
-          continue;
-        }
-        learned_candidates.push_back(prediction.word);
-      }
-      if (learned_candidates.empty()) {
-        continue;
-      }
-      AppendCandidates(learned_candidates, &all_learned_candidates,
-                       &seen_all_learned);
-
-      if (is_contextual) {
-        for (const auto& prediction : predictions) {
-          if (!IsRecentLearningPrediction(prediction, now, 2 * 3600)) {
-            continue;
-          }
-          RankedLearningCandidate candidate = {
-              prediction.word, prediction.commits, prediction.tick};
-          auto found = contextual_candidate_scores.find(prediction.word);
-          if (found == contextual_candidate_scores.end() ||
-              IsBetterRankedLearningCandidate(candidate, found->second)) {
-            contextual_candidate_scores[prediction.word] = candidate;
-          }
-        }
-        continue;
-      }
-
-      for (const auto& prediction : predictions) {
-        if (!IsRecentLearningPrediction(prediction, now, 1800)) {
-          continue;
-        }
-        if (best_recent_query_candidate.empty() ||
-            prediction.tick > best_recent_query_tick ||
-            (prediction.tick == best_recent_query_tick &&
-             prediction.commits > best_recent_query_commits)) {
-          best_recent_query_candidate = prediction.word;
-          best_recent_query_commits = prediction.commits;
-          best_recent_query_tick = prediction.tick;
-        }
+    vector<RankedLearningCandidate> ranked;
+    for (const auto& item : candidate_scores) {
+      ranked.push_back(item.second);
+    }
+    std::sort(ranked.begin(), ranked.end(), IsBetterRankedLearningCandidate);
+    for (const auto& candidate : ranked) {
+      all_learned_candidates.push_back(candidate.word);
+      Prediction prediction{candidate.word, 0.0, candidate.commits, 0.0,
+                            candidate.tick};
+      if (recent_learning_seconds_ > 0 &&
+          IsRecentLearningPrediction(prediction, now,
+                                     recent_learning_seconds_)) {
+        recent_learned_candidates.push_back(candidate.word);
       }
     }
   }
-
-  if (!contextual_candidate_scores.empty()) {
-    vector<RankedLearningCandidate> ranked_contextual_candidates;
-    ranked_contextual_candidates.reserve(contextual_candidate_scores.size());
-    for (const auto& item : contextual_candidate_scores) {
-      ranked_contextual_candidates.push_back(item.second);
-    }
-    std::sort(ranked_contextual_candidates.begin(),
-              ranked_contextual_candidates.end(),
-              [](const RankedLearningCandidate& lhs,
-                 const RankedLearningCandidate& rhs) {
-                return IsBetterRankedLearningCandidate(lhs, rhs);
-              });
-    const size_t limit =
-        std::min<size_t>(2, ranked_contextual_candidates.size());
-    for (size_t i = 0; i < limit; ++i) {
-      top_contextual_candidates.push_back(ranked_contextual_candidates[i].word);
-    }
-  }
-
-  // Promote rule-based candidates only when no recent learning candidates exist
-  // in either the direct-query (30 min) or contextual (2 hour) windows.
-  const bool has_recent_learning = !best_recent_query_candidate.empty() ||
-                                   !top_contextual_candidates.empty();
 
   // 根据 user_rule_priority 决定用户规则候选的位置
   if (user_rule_priority_ == UserRulePriority::High) {
     // high：用户规则候选始终在最前面，不受学习项影响
     AppendCandidates(user_rule_candidates, &merged, &seen);
-    if (!has_recent_learning) {
-      AppendCandidates(rule_candidates, &merged, &seen);
-    } else {
-      if (!best_recent_query_candidate.empty()) {
-        vector<string> best_recent_query = {best_recent_query_candidate};
-        AppendCandidates(best_recent_query, &merged, &seen);
-      }
-      AppendCandidates(top_contextual_candidates, &merged, &seen);
-      AppendCandidates(rule_candidates, &merged, &seen);
-    }
+    AppendCandidates(recent_learned_candidates, &merged, &seen);
+    AppendCandidates(rule_candidates, &merged, &seen);
     AppendCandidates(all_learned_candidates, &merged, &seen);
   } else if (user_rule_priority_ == UserRulePriority::Auto) {
     // auto：无新学习项时用户规则在前，有新学习项则学习项顶替到前面
-    if (!has_recent_learning) {
-      AppendCandidates(rule_candidates, &merged, &seen);
-    } else {
-      if (!best_recent_query_candidate.empty()) {
-        vector<string> best_recent_query = {best_recent_query_candidate};
-        AppendCandidates(best_recent_query, &merged, &seen);
-      }
-      AppendCandidates(top_contextual_candidates, &merged, &seen);
-      AppendCandidates(rule_candidates, &merged, &seen);
-    }
+    AppendCandidates(recent_learned_candidates, &merged, &seen);
+    AppendCandidates(rule_candidates, &merged, &seen);
     AppendCandidates(all_learned_candidates, &merged, &seen);
   } else {
     // low：先不插入用户规则候选，收集其余候选后插入到第5位（index 4）
@@ -785,16 +1005,8 @@ bool PredictEngine::Predict(Context* ctx, const string& context_query) {
         builtin_rule_candidates.push_back(c);
       }
     }
-    if (!has_recent_learning) {
-      AppendCandidates(builtin_rule_candidates, &merged, &seen);
-    } else {
-      if (!best_recent_query_candidate.empty()) {
-        vector<string> best_recent_query = {best_recent_query_candidate};
-        AppendCandidates(best_recent_query, &merged, &seen);
-      }
-      AppendCandidates(top_contextual_candidates, &merged, &seen);
-      AppendCandidates(builtin_rule_candidates, &merged, &seen);
-    }
+    AppendCandidates(recent_learned_candidates, &merged, &seen);
+    AppendCandidates(builtin_rule_candidates, &merged, &seen);
     AppendCandidates(all_learned_candidates, &merged, &seen);
     // 将用户规则候选插入到第5候选位置（index 4），重复项跳过
     static constexpr size_t kLowInsertPos = 4;
@@ -810,9 +1022,16 @@ bool PredictEngine::Predict(Context* ctx, const string& context_query) {
   if (fallback_db_ &&
       (merged.empty() || (min_candidates_ > 0 &&
                           static_cast<int>(merged.size()) < min_candidates_))) {
-    vector<string> fallback_candidates;
-    if (fallback_db_->Lookup(context_query, &fallback_candidates)) {
-      AppendCandidates(fallback_candidates, &merged, &seen);
+    for (const auto& query : text_queries) {
+      vector<string> fallback_candidates;
+      if (fallback_db_->Lookup(query, &fallback_candidates)) {
+        AppendCandidates(fallback_candidates, &merged, &seen);
+      }
+      if (!merged.empty() &&
+          (min_candidates_ <= 0 ||
+           static_cast<int>(merged.size()) >= min_candidates_)) {
+        break;
+      }
     }
   }
 
@@ -862,16 +1081,33 @@ void PredictEngine::UpdatePredict(Context* ctx,
   if (!level_db_) {
     return;
   }
-  UpdatePredict(key, word, todelete);
-  if (!enable_scene_learning_ || !ctx) {
+  const string scene = DetectScene(ctx);
+  if (todelete) {
+    // Deletion happens before the selected prediction enters commit history.
+    set<string> delete_keys;
+    for (const auto& lookup_key : BuildLookupKeys(ctx, key)) {
+      string nested_key = lookup_key;
+      if (boost::starts_with(lookup_key, kSceneKeyPrefix)) {
+        string lookup_scene;
+        if (!SplitScenePayload(lookup_key.substr(sizeof(kSceneKeyPrefix) - 1),
+                               &lookup_scene, &nested_key)) {
+          continue;
+        }
+      }
+      delete_keys.insert(BuildSceneKey(scene, nested_key));
+    }
+    for (const auto& delete_key : delete_keys) {
+      level_db_->UpdatePredict(delete_key, word, true);
+    }
     return;
   }
   if (!IsContextSnapshotSafeText(key) || !IsContextSnapshotSafeText(word)) {
     return;
   }
-
-  const string scene = DetectScene(ctx);
-  level_db_->UpdatePredict(BuildSceneKey(scene, key), word, todelete);
+  level_db_->UpdatePredict(BuildSceneKey(scene, key), word, false);
+  if (!enable_scene_learning_ || !ctx) {
+    return;
+  }
 
   if (ctx->commit_history().size() < 3) {
     return;
@@ -884,10 +1120,14 @@ void PredictEngine::UpdatePredict(Context* ctx,
     return;
   }
   vector<string> context_chain = {first.text, middle.text};
+  // Reuse learned context regardless of whether its text was committed in one
+  // piece or two. The target word is learned only after it is actually
+  // committed.
+  const string joined_query = first.text + middle.text;
+  level_db_->UpdatePredict(BuildSceneKey(scene, joined_query), word, false);
   const string context_chain_key = BuildChainKey(context_chain);
-  level_db_->UpdatePredict(context_chain_key, word, todelete);
   level_db_->UpdatePredict(BuildSceneKey(scene, context_chain_key), word,
-                           todelete);
+                           false);
 }
 
 void PredictEngine::AppendCandidates(const vector<string>& source,
@@ -911,18 +1151,44 @@ vector<string> PredictEngine::BuildLookupKeys(Context* ctx,
     return keys;
   }
   const string scene = DetectScene(ctx);
+  const auto append_query = [&](const string& text_query) {
+    keys.push_back(BuildSceneKey(scene, text_query));
+    if (scene != kDefaultScene) {
+      keys.push_back(BuildSceneKey(kDefaultScene, text_query));
+    }
+    keys.push_back(text_query);  // Legacy unscoped records belong to general.
+  };
   vector<string> recent = CollectRecentCommits(ctx, max_context_commits_);
   if (recent.size() >= 2) {
     vector<string> context_chain = {recent[recent.size() - 2], recent.back()};
     const string context_chain_key = BuildChainKey(context_chain);
-    keys.push_back(BuildSceneKey(scene, context_chain_key));
-    keys.push_back(context_chain_key);
+    append_query(context_chain_key);
   }
-  if (IsContextSnapshotSafeText(query)) {
-    keys.push_back(BuildSceneKey(scene, query));
+  const auto text_queries =
+      BuildEquivalentTextQueries(BuildTextQueries(ctx, query));
+  for (const auto& text_query : text_queries) {
+    if (IsContextSnapshotSafeText(text_query)) {
+      append_query(text_query);
+    } else {
+      keys.push_back(text_query);
+    }
   }
-  keys.push_back(query);
   return keys;
+}
+
+vector<string> PredictEngine::BuildTextQueries(Context* ctx,
+                                               const string& query) const {
+  if (query.empty()) {
+    return {};
+  }
+  const auto recent = CollectRecentCommits(ctx, max_context_commits_);
+  if (recent.size() >= 2 && recent.back() == query) {
+    const string joined = recent[recent.size() - 2] + recent.back();
+    if (joined != query) {
+      return {joined, query};
+    }
+  }
+  return {query};
 }
 
 vector<string> PredictEngine::CollectRecentCommits(Context* ctx,
@@ -934,7 +1200,7 @@ vector<string> PredictEngine::CollectRecentCommits(Context* ctx,
   for (auto it = ctx->commit_history().rbegin();
        it != ctx->commit_history().rend() && commits.size() < limit; ++it) {
     if (!IsContextualRecord(*it)) {
-      continue;
+      break;
     }
     commits.push_back(it->text);
   }
@@ -942,38 +1208,164 @@ vector<string> PredictEngine::CollectRecentCommits(Context* ctx,
   return commits;
 }
 
+void PredictEngine::ConfigureScenes(Config* config) {
+  scene_keywords_ = builtin_scene_keywords();
+  scene_client_apps_ = builtin_scene_client_apps();
+  scene_options_ = builtin_scene_options();
+  scene_priority_ = builtin_scene_priority();
+  scene_history_commits_ = 6;
+  scene_ascii_heuristic_ = true;
+  scene_detection_enabled_ = true;
+  scene_keyword_fallback_ = false;
+  if (!config)
+    return;
+  const string root = "predictor/scene_detection/";
+  bool inherit_defaults = true;
+  config->GetBool(root + "inherit_defaults", &inherit_defaults);
+  if (!inherit_defaults) {
+    scene_keywords_.clear();
+    scene_client_apps_.clear();
+    scene_options_.clear();
+    scene_priority_.clear();
+  }
+  config->GetBool(root + "enabled", &scene_detection_enabled_);
+  config->GetBool(root + "ascii_heuristic", &scene_ascii_heuristic_);
+  config->GetInt(root + "history_commits", &scene_history_commits_);
+  string fallback = "general";
+  config->GetString(root + "fallback", &fallback);
+  scene_keyword_fallback_ = fallback == "keywords";
+  if (fallback != "general" && fallback != "keywords")
+    LOG(WARNING) << "unknown predictor scene fallback: " << fallback;
+  scene_history_commits_ = std::max(0, std::min(20, scene_history_commits_));
+  if (auto keywords = config->GetMap(root + "keywords")) {
+    for (const auto& item : *keywords) {
+      auto list = As<ConfigList>(item.second);
+      if (!IsSafeSceneName(item.first) || !list)
+        continue;
+      auto& words = scene_keywords_[item.first];
+      words.clear();
+      for (size_t i = 0; i < list->size(); ++i) {
+        auto value = list->GetValueAt(i);
+        if (value && !value->str().empty())
+          words.push_back(ToLowerCopy(value->str()));
+      }
+    }
+  }
+  if (auto priority = config->GetList(root + "priority")) {
+    scene_priority_.clear();
+    for (size_t i = 0; i < priority->size(); ++i) {
+      auto value = priority->GetValueAt(i);
+      if (value && IsSafeSceneName(value->str()) &&
+          std::find(scene_priority_.begin(), scene_priority_.end(),
+                    value->str()) == scene_priority_.end())
+        scene_priority_.push_back(value->str());
+    }
+  }
+  if (auto client_apps = config->GetMap(root + "client_apps")) {
+    for (const auto& item : *client_apps) {
+      auto list = As<ConfigList>(item.second);
+      if (!IsSafeSceneName(item.first) || !list)
+        continue;
+      auto& patterns = scene_client_apps_[item.first];
+      patterns.clear();
+      for (size_t i = 0; i < list->size(); ++i) {
+        auto value = list->GetValueAt(i);
+        if (value && !value->str().empty())
+          patterns.push_back(ToLowerCopy(value->str()));
+      }
+    }
+  }
+  if (auto options = config->GetMap(root + "options")) {
+    for (const auto& item : *options) {
+      auto value = As<ConfigValue>(item.second);
+      if (!IsSafeSceneName(item.first) || !value)
+        continue;
+      if (value->str().empty())
+        scene_options_.erase(item.first);
+      else if (IsSafeSceneName(value->str()))
+        scene_options_[item.first] = value->str();
+    }
+  }
+  for (const auto& item : scene_keywords_) {
+    if (std::find(scene_priority_.begin(), scene_priority_.end(), item.first) ==
+        scene_priority_.end())
+      scene_priority_.push_back(item.first);
+  }
+  for (const auto& item : scene_client_apps_) {
+    if (std::find(scene_priority_.begin(), scene_priority_.end(), item.first) ==
+        scene_priority_.end())
+      scene_priority_.push_back(item.first);
+  }
+  for (const auto& item : scene_options_) {
+    if (std::find(scene_priority_.begin(), scene_priority_.end(), item.first) ==
+        scene_priority_.end())
+      scene_priority_.push_back(item.first);
+  }
+}
+
 string PredictEngine::DetectScene(Context* ctx) const {
   if (!ctx) {
     return kDefaultScene;
   }
-  string explicit_scene = ctx->get_property("predict_scene");
-  if (explicit_scene == "chat" || explicit_scene == "office" ||
-      explicit_scene == "programming" || explicit_scene == "general") {
-    return explicit_scene;
+  if (scene_detection_enabled_) {
+    const string client_app = ToLowerCopy(ctx->get_property("client_app"));
+    if (!client_app.empty()) {
+      for (const auto& scene : scene_priority_) {
+        auto patterns = scene_client_apps_.find(scene);
+        if (patterns == scene_client_apps_.end())
+          continue;
+        for (const auto& pattern : patterns->second) {
+          if (client_app.find(pattern) != string::npos) {
+            VLOG(1) << "predict scene=" << scene << " source=client_app";
+            return scene;
+          }
+        }
+      }
+    }
   }
-
-  int programming_score = 0;
-  int office_score = 0;
-  int chat_score = 0;
-  for (const auto& text : CollectRecentCommits(ctx, 6)) {
-    programming_score += LooksLikeProgramming(text) ? 2 : 0;
-    office_score += LooksLikeOffice(text) ? 2 : 0;
-    chat_score += LooksLikeChat(text) ? 2 : 0;
+  for (const auto& scene : scene_priority_) {
+    auto option = scene_options_.find(scene);
+    if (option != scene_options_.end() && ctx->get_option(option->second)) {
+      VLOG(1) << "predict scene=" << scene << " source=option";
+      return scene;
+    }
   }
-  if (ctx->get_option("ascii_mode")) {
-    ++programming_score;
+  if (!scene_detection_enabled_ || !scene_keyword_fallback_)
+    return kDefaultScene;
+  map<string, int> scores;
+  for (const auto& text : CollectRecentCommits(ctx, scene_history_commits_)) {
+    const string lower = ToLowerCopy(text);
+    bool programming_keyword = false;
+    for (const auto& item : scene_keywords_) {
+      for (const auto& keyword : item.second) {
+        if (lower.find(keyword) != string::npos) {
+          scores[item.first] += 2;
+          programming_keyword =
+              programming_keyword || item.first == "programming";
+          break;
+        }
+      }
+    }
+    if (scene_ascii_heuristic_ && !programming_keyword &&
+        LooksLikeAsciiCode(text))
+      scores["programming"] += 2;
   }
-  if (programming_score >= office_score && programming_score >= chat_score &&
-      programming_score > 0) {
-    return "programming";
+  if (scene_ascii_heuristic_ && ctx->get_option("ascii_mode"))
+    ++scores["programming"];
+  string selected = kDefaultScene;
+  int best_score = 0;
+  vector<string> priority = scene_priority_;
+  if (std::find(priority.begin(), priority.end(), "programming") ==
+      priority.end())
+    priority.push_back("programming");
+  for (const auto& scene : priority) {
+    if (scores[scene] > best_score) {
+      selected = scene;
+      best_score = scores[scene];
+    }
   }
-  if (office_score >= chat_score && office_score > 0) {
-    return "office";
-  }
-  if (chat_score > 0) {
-    return "chat";
-  }
-  return kDefaultScene;
+  VLOG(1) << "predict scene=" << selected << " score=" << best_score;
+  return selected;
 }
 
 string PredictEngine::BuildSceneKey(const string& scene,
@@ -996,7 +1388,7 @@ PredictEngineComponent::PredictEngineComponent() {}
 PredictEngineComponent::~PredictEngineComponent() {}
 
 PredictEngine* PredictEngineComponent::Create(const Ticket& ticket) {
-  string level_db_name = "predict.userdb";
+  string level_db_name;
   string fallback_db_name = "predict.db";
   string rules_db_name = "predict_rule.db";
   string db_name;
@@ -1005,6 +1397,7 @@ PredictEngine* PredictEngineComponent::Create(const Ticket& ticket) {
   int max_iterations = 0;
   int deleted_record_expire_days = 0;
   int max_context_commits = 2;
+  int recent_learning_seconds = 7200;
   const bool enable_rule_prediction = true;
   const bool enable_scene_learning = true;
   UserRulePriority user_rule_priority = UserRulePriority::Auto;
@@ -1024,7 +1417,9 @@ PredictEngine* PredictEngineComponent::Create(const Ticket& ticket) {
         fallback_db_name = db_name;
       }
     }
-    config->GetString("predictor/fallback_db", &fallback_db_name);
+    if (!level_db_name.empty()) {
+      config->GetString("predictor/fallback_db", &fallback_db_name);
+    }
     config->GetInt("predictor/min_candidates", &min_candidates);
     config->GetInt("predictor/max_candidates", &max_candidates);
     config->GetInt("predictor/max_iterations", &max_iterations);
@@ -1032,6 +1427,8 @@ PredictEngine* PredictEngineComponent::Create(const Ticket& ticket) {
                    &deleted_record_expire_days);
     config->GetString("predictor/rule_db", &rules_db_name);
     config->GetInt("predictor/max_context_commits", &max_context_commits);
+    config->GetInt("predictor/recent_learning_seconds",
+                   &recent_learning_seconds);
     string user_rule_priority_str;
     if (config->GetString("predictor/user_rule_priority",
                           &user_rule_priority_str)) {
@@ -1044,10 +1441,6 @@ PredictEngine* PredictEngineComponent::Create(const Ticket& ticket) {
     }
   }
 
-  the<ResourceResolver> resolver(Service::instance().CreateResourceResolver(
-      kPredictDbPredictDbResourceType));
-  auto file_path = resolver->ResolvePath(level_db_name);
-  an<PredictDb> level_db = PredictDbManager::instance().GetPredictDb(file_path);
   an<LegacyPredictDb> fallback_db;
   if (!fallback_db_name.empty()) {
     static const ResourceType kPredictDbResourceType = {"predict_db", "", ""};
@@ -1057,6 +1450,24 @@ PredictEngine* PredictEngineComponent::Create(const Ticket& ticket) {
     fallback_db =
         LegacyPredictDbManager::instance().GetPredictDb(fallback_path);
   }
+
+  if (level_db_name.empty()) {
+    // Upstream configuration selects a read-only static database. Do not open
+    // a LevelDB or a rule database as an incidental side effect.
+    if (!fallback_db || !fallback_db->valid()) {
+      LOG(ERROR) << "failed to load legacy predict db: " << fallback_db_name;
+      return nullptr;
+    }
+    LOG(INFO) << "using legacy static predictor: " << fallback_db_name;
+    return new PredictEngine(nullptr, fallback_db, nullptr, max_iterations, 0,
+                             max_candidates, 0, false, false, 1,
+                             UserRulePriority::Auto, 0);
+  }
+
+  the<ResourceResolver> resolver(Service::instance().CreateResourceResolver(
+      kPredictDbPredictDbResourceType));
+  auto file_path = resolver->ResolvePath(level_db_name);
+  an<PredictDb> level_db = PredictDbManager::instance().GetPredictDb(file_path);
 
   an<RuleTriggerEngine> rule_engine = New<RuleTriggerEngine>();
   the<ResourceResolver> trigger_resolver(
@@ -1071,18 +1482,18 @@ PredictEngine* PredictEngineComponent::Create(const Ticket& ticket) {
                              min_candidates, max_candidates,
                              deleted_record_expire_days, enable_rule_prediction,
                              enable_scene_learning, max_context_commits,
-                             user_rule_priority);
+                             user_rule_priority, recent_learning_seconds,
+                             ticket.schema ? ticket.schema->config() : nullptr);
   }
   if (fallback_db && fallback_db->valid()) {
     return new PredictEngine(level_db, fallback_db, rule_engine, max_iterations,
                              min_candidates, max_candidates,
                              deleted_record_expire_days, enable_rule_prediction,
                              enable_scene_learning, max_context_commits,
-                             user_rule_priority);
+                             user_rule_priority, recent_learning_seconds,
+                             ticket.schema ? ticket.schema->config() : nullptr);
   }
-  {
-    LOG(ERROR) << "failed to load predict db: " << level_db_name;
-  }
+  { LOG(ERROR) << "failed to load predict db: " << level_db_name; }
 
   return nullptr;
 }
@@ -1114,6 +1525,54 @@ PredictDb::PredictDb(const path& file_path) {
   if (!status.ok()) {
     LOG(ERROR) << "failed to open leveldb database: " << file_path;
     db_ = nullptr;
+  }
+  if (db_) {
+    // Old versions left duplicate words in a key's vector. Preserve the exact
+    // query bytes: trailing spaces may be intentional and cannot be inferred.
+    string format;
+    const bool needs_normalization =
+        !db_->Get(leveldb::ReadOptions(), "\x01/predict_format", &format)
+             .ok() ||
+        format != "2";
+    leveldb::WriteBatch migration;
+    the<leveldb::Iterator> it(db_->NewIterator(leveldb::ReadOptions()));
+    for (it->SeekToFirst(); needs_normalization && it->Valid(); it->Next()) {
+      const string key = it->key().ToString();
+      if (key.empty() || key[0] == '\x01' || key[0] == '/')
+        continue;
+      vector<Prediction> predictions;
+      if (!DecodePredictions(it->value().ToString(), &predictions))
+        continue;
+      const size_t original_size = predictions.size();
+      NormalizePredictions(&predictions);
+      if (predictions.size() != original_size) {
+        msgpack::sbuffer buffer;
+        msgpack::pack(buffer, predictions);
+        migration.Put(key, leveldb::Slice(buffer.data(), buffer.size()));
+      }
+    }
+    status = it->status();
+    if (status.ok()) {
+      migration.Put("\x01/predict_format", "2");
+      migration.Put("\x01/db_type", "predictdb");
+      string db_name;
+      if (!db_->Get(leveldb::ReadOptions(), "\x01/db_name", &db_name).ok()) {
+        db_name = file_path.filename().string();
+        if (boost::ends_with(db_name, ".userdb")) {
+          db_name.resize(db_name.size() - 7);
+        }
+        migration.Put("\x01/db_name", db_name);
+      }
+      leveldb::WriteOptions write_options;
+      write_options.sync = true;
+      status = db_->Write(write_options, &migration);
+    }
+    if (!status.ok()) {
+      LOG(ERROR) << "failed migrating predict database: " << status.ToString();
+      it.reset();
+      delete db_;
+      db_ = nullptr;
+    }
   }
   Clear();
 }
@@ -1224,6 +1683,8 @@ void PredictDb::UpdatePredict(const string& key,
       predict.clear();
     }
 
+    NormalizePredictions(&predict);
+
     bool found = false;
     double total_count = 0.0;
 
@@ -1236,6 +1697,7 @@ void PredictDb::UpdatePredict(const string& key,
       // 标记所有匹配的重复记录
       for (auto& entry : predict) {
         if (entry.word == word) {
+          current_tick = std::max(current_tick, entry.tick);
           entry.commits = std::min(-1, -std::abs(entry.commits));
           entry.dee = 0.0;
           entry.tick = current_tick;
@@ -1246,9 +1708,13 @@ void PredictDb::UpdatePredict(const string& key,
     } else {
       for (auto& entry : predict) {
         if (entry.word == word) {
+          current_tick = std::max(current_tick, entry.tick);
           // 如果是已删除的记录（commits < 0），恢复它
           if (entry.commits < 0) {
             entry.commits = -entry.commits;
+            // A deliberate re-learning must be newer than its tombstone even
+            // when both user actions occur within the same clock second.
+            current_tick = std::max(current_tick, entry.tick + 1);
           }
           entry.count += 1.0 / (total_count + 1.0);
           entry.commits += 1;
@@ -1259,16 +1725,16 @@ void PredictDb::UpdatePredict(const string& key,
         }
       }
     }
-    if (!found && !todelete) {
-      predict.push_back({word, 1.0 / (total_count + 1.0), 1,
-                         1.0 / (total_count + 1.0), current_tick});
+    if (!found) {
+      predict.push_back(
+          {word, todelete ? 0.0 : 1.0 / (total_count + 1.0), todelete ? -1 : 1,
+           todelete ? 0.0 : 1.0 / (total_count + 1.0), current_tick});
     }
     SortPredictions(predict);
 
   } else {
-    if (!todelete) {
-      predict.push_back({word, 1.0, 1, 1.0, current_tick});
-    }
+    predict.push_back({word, todelete ? 0.0 : 1.0, todelete ? -1 : 1,
+                       todelete ? 0.0 : 1.0, current_tick});
   }
 
   msgpack::sbuffer sbuf;
@@ -1293,7 +1759,7 @@ bool PredictDb::Backup(const path& snapshot_file,
   }
 
   uint64_t current_time = static_cast<uint64_t>(std::time(nullptr));
-  WriteSnapshotHeader(db_, snapshot_file, "# Rime user dictionary", &out);
+  WriteSnapshotHeader(db_, snapshot_file, "# Rime predict dictionary", &out);
 
   // 用于计算已删除记录的过期时间
   const uint64_t expire_seconds =
@@ -1352,6 +1818,7 @@ bool PredictDb::BackupContext(const path& snapshot_file,
       static_cast<uint64_t>(deleted_record_expire_days) * 24 * 3600;
   const bool enable_expire = (deleted_record_expire_days > 0);
 
+  map<string, std::pair<ContextSnapshotEntry, vector<Prediction>>> snapshots;
   leveldb::Iterator* it = db_->NewIterator(leveldb::ReadOptions());
   for (it->SeekToFirst(); it->Valid(); it->Next()) {
     string key = it->key().ToString();
@@ -1359,7 +1826,8 @@ bool PredictDb::BackupContext(const path& snapshot_file,
     if (!ParseContextSnapshotKey(key, &entry)) {
       continue;
     }
-    if ((!entry.query.empty() && !IsContextSnapshotSafeText(entry.query)) ||
+    if (!IsSafeSceneName(entry.scene) ||
+        (!entry.query.empty() && !IsContextSnapshotSafeText(entry.query)) ||
         !AreContextSnapshotSafeTexts(entry.context_chain)) {
       continue;
     }
@@ -1369,7 +1837,25 @@ bool PredictDb::BackupContext(const path& snapshot_file,
     if (!DecodePredictions(value, &predict)) {
       continue;
     }
-    for (const auto& p : predict) {
+    const string nested_key =
+        entry.context_chain.empty()
+            ? entry.query
+            : string(kChainKeyPrefix) +
+                  boost::algorithm::join(entry.context_chain, "\n");
+    const string scoped_key =
+        string(kSceneKeyPrefix) + entry.scene + "|" + nested_key;
+    auto& snapshot = snapshots[scoped_key];
+    snapshot.first = std::move(entry);
+    snapshot.second.insert(snapshot.second.end(), predict.begin(),
+                           predict.end());
+  }
+  delete it;
+
+  for (auto& item : snapshots) {
+    const auto& entry = item.second.first;
+    auto& predictions = item.second.second;
+    NormalizePredictions(&predictions);
+    for (const auto& p : predictions) {
       if (enable_expire && p.commits < 0 && p.tick > 0 &&
           current_time > p.tick && (current_time - p.tick) >= expire_seconds) {
         continue;
@@ -1378,20 +1864,17 @@ bool PredictDb::BackupContext(const path& snapshot_file,
         continue;
       }
       out << ContextSnapshotTypeName(entry.type);
-      if (!entry.scene.empty()) {
-        out << "\tscene=" << entry.scene;
+      if (!entry.context_chain.empty()) {
+        out << ":(\"" << boost::algorithm::join(entry.context_chain, "\").(\"")
+            << "\")=word:(\"" << p.word << "\")";
       }
+      out << "\tscene=" << entry.scene;
       if (!entry.query.empty()) {
-        out << "\tquery=" << entry.query;
+        out << "\tquery=" << entry.query << "\tword=" << p.word;
       }
-      for (const auto& item : entry.context_chain) {
-        out << "\tcontext_chain_item=" << item;
-      }
-      out << "\tword=" << p.word << "\tc=" << p.commits << " d=" << p.dee
-          << " t=" << p.tick << "\n";
+      out << "\tc=" << p.commits << " d=" << p.dee << " t=" << p.tick << "\n";
     }
   }
-  delete it;
   out.close();
   return true;
 }
@@ -1410,7 +1893,8 @@ bool PredictDb::Restore(const path& snapshot_file) {
 
   const bool is_legacy_export = (line == "Rime predict dictionary export");
   const bool is_rime_user_dict = (line == "# Rime user dictionary");
-  if (!is_legacy_export && !is_rime_user_dict) {
+  const bool is_predict_dict = (line == "# Rime predict dictionary");
+  if (!is_legacy_export && !is_rime_user_dict && !is_predict_dict) {
     LOG(ERROR) << "invalid predict db backup file format";
     return false;
   }
@@ -1480,9 +1964,12 @@ bool PredictDb::RestoreContext(const path& snapshot_file) {
     }
 
     ContextSnapshotEntry entry;
-    if (!ParseContextSnapshotType(fields.front(), &entry.type)) {
+    const bool compact = fields.front().find(':') != string::npos;
+    if (compact ? !ParseCompactContextSnapshot(fields.front(), &entry)
+                : !ParseContextSnapshotType(fields.front(), &entry.type)) {
       continue;
     }
+    string metadata = "c=0";
     for (size_t i = 1; i < fields.size(); ++i) {
       size_t eq = fields[i].find('=');
       if (eq == string::npos) {
@@ -1490,35 +1977,34 @@ bool PredictDb::RestoreContext(const path& snapshot_file) {
       }
       const string field = fields[i].substr(0, eq);
       const string value = fields[i].substr(eq + 1);
-      try {
-        if (field == "scene") {
-          entry.scene = value;
-        } else if (field == "query") {
-          entry.query = value;
-        } else if (field == "context_chain_item") {
-          entry.context_chain.push_back(value);
-        } else if (field == "word") {
-          entry.word = value;
-        } else if (field == "c") {
-          entry.commits = std::stoi(value);
-        } else if (field == "d") {
-          entry.dee = std::stod(value);
-        } else if (field == "t") {
-          entry.tick = std::stoull(value);
-        }
-      } catch (...) {
-        LOG(WARNING) << "failed parsing context snapshot field: " << fields[i];
+      if (field == "scene") {
+        entry.scene = value;
+      } else if (field == "query" && !compact) {
+        entry.query = value;
+      } else if (field == "context_chain_item" && !compact) {
+        entry.context_chain.push_back(value);
+      } else if (field == "word" && !compact) {
+        entry.word = value;
+      } else if (field == "c" || field == "d" || field == "t") {
+        metadata += " " + fields[i];
       }
     }
-    entry.count = entry.dee;
-    if (!IsContextSnapshotSafeText(entry.word)) {
+    if (!ParsePredictionMetadata(metadata, &entry.commits, &entry.dee,
+                                 &entry.tick, &entry.count) ||
+        !IsContextSnapshotSafeText(entry.word)) {
+      continue;
+    }
+    if (entry.scene.empty()) {
+      entry.scene = kDefaultScene;
+    }
+    if (!IsSafeSceneName(entry.scene)) {
       continue;
     }
 
     string internal_key;
     switch (entry.type) {
       case ContextSnapshotType::kSceneQuery:
-        if (entry.scene.empty() || !IsContextSnapshotSafeText(entry.query)) {
+        if (!IsContextSnapshotSafeText(entry.query)) {
           continue;
         }
         internal_key =
@@ -1526,14 +2012,6 @@ bool PredictDb::RestoreContext(const path& snapshot_file) {
         break;
       case ContextSnapshotType::kContextChain:
         if (entry.context_chain.empty() ||
-            !AreContextSnapshotSafeTexts(entry.context_chain)) {
-          continue;
-        }
-        internal_key = string(kChainKeyPrefix) +
-                       boost::algorithm::join(entry.context_chain, "\n");
-        break;
-      case ContextSnapshotType::kSceneContextChain:
-        if (entry.scene.empty() || entry.context_chain.empty() ||
             !AreContextSnapshotSafeTexts(entry.context_chain)) {
           continue;
         }

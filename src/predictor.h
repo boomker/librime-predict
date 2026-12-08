@@ -1,7 +1,10 @@
 #ifndef RIME_PREDICTOR_H_
 #define RIME_PREDICTOR_H_
 
+#include <chrono>
+#include <optional>
 #include <rime/common.h>
+#include <rime/commit_history.h>
 #include <rime/processor.h>
 
 namespace rime {
@@ -27,6 +30,11 @@ class Predictor : public Processor {
   ProcessResult ProcessKeyEvent(const KeyEvent& key_event) override;
 
  protected:
+  void OnCommit(Context* ctx);
+  void PreparePredictionContext(Context* source,
+                                Context* target,
+                                bool respect_commit_interval = true) const;
+  virtual std::chrono::steady_clock::time_point CommitTime() const;
   void OnContextUpdate(Context* ctx);
   void OnSelect(Context* ctx);
   void OnDelete(Context* ctx);
@@ -51,6 +59,13 @@ class Predictor : public Processor {
   string cancel_key_;
 
   an<PredictEngine> predict_engine_;
+  // Keep canonical candidate text locally; never rewrite shared commit history.
+  CommitHistory displayed_history_;
+  CommitHistory normalized_history_;
+  int max_commit_interval_seconds_ = 10;
+  size_t active_history_size_ = 0;
+  std::optional<std::chrono::steady_clock::time_point> last_commit_time_;
+  connection commit_connection_;
   connection select_connection_;
   connection context_update_connection_;
   connection delete_connection_;

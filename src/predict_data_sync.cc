@@ -2,6 +2,7 @@
 
 #include <boost/algorithm/string.hpp>
 #include <filesystem>
+#include <set>
 #include <rime/service.h>
 #include <rime/schema.h>
 #include <rime/deployer.h>
@@ -18,18 +19,17 @@ static const ResourceType kPredictDbResourceType = {"level_predict_db", "", ""};
 
 static string GetContextSnapshotFileName(const string& db_name) {
   if (boost::ends_with(db_name, ".userdb")) {
-    return db_name.substr(0, db_name.size() - 7) + "_context.userdb" +
-           predict_snapshot_extension;
+    return db_name.substr(0, db_name.size() - 7) + "_context" + ".userdb.txt";
   }
   return db_name + "_context" + predict_snapshot_extension;
 }
 
 static string GetUserPredictDbName(Config* config) {
   if (!config) {
-    return "predict.userdb";
+    return "";
   }
 
-  string level_db_name = "predict.userdb";
+  string level_db_name;
   string db_name;
   if (!config->GetString("predictor/predictdb", &level_db_name)) {
     if (config->GetString("predictor/db", &db_name) &&
@@ -61,8 +61,7 @@ static int GetDeletedRecordExpireDays(const string& db_name) {
         }
 
         int schema_expire_days = 0;
-        config->GetInt("predictor/garbage_expire_days",
-                       &schema_expire_days);
+        config->GetInt("predictor/garbage_expire_days", &schema_expire_days);
         if (!found) {
           expire_days = schema_expire_days;
           found = true;
@@ -85,9 +84,31 @@ static bool SyncPredictDb(Deployer* deployer, const string& db_name) {
       Service::instance().CreateResourceResolver(kPredictDbResourceType));
   auto file_path = resolver->ResolvePath(db_name);
 
+  path sync_dir(deployer->sync_dir);
   if (!fs::exists(file_path)) {
-    LOG(INFO) << "predict db not exists: " << file_path;
-    return true;  // 不存在不算失败
+    const vector<string> snapshot_names = {db_name + predict_snapshot_extension,
+                                           GetContextSnapshotFileName(db_name)};
+    auto has_snapshot = [&](const path& directory) {
+      for (const auto& name : snapshot_names) {
+        if (fs::is_regular_file(directory / name))
+          return true;
+      }
+      return false;
+    };
+    bool can_restore = has_snapshot(sync_dir);
+    if (!can_restore && fs::is_directory(sync_dir)) {
+      for (const auto& entry : fs::directory_iterator(sync_dir)) {
+        if (fs::is_directory(entry.path()) &&
+            has_snapshot(path(entry.path()))) {
+          can_restore = true;
+          break;
+        }
+      }
+    }
+    if (!can_restore) {
+      LOG(INFO) << "no local predict db or snapshot: " << file_path;
+      return true;
+    }
   }
 
   auto predict_db = PredictDbManager::instance().GetPredictDb(file_path);
@@ -96,7 +117,6 @@ static bool SyncPredictDb(Deployer* deployer, const string& db_name) {
     return false;
   }
 
-  path sync_dir(deployer->sync_dir);
   path backup_dir(deployer->user_data_sync_dir());
   if (!fs::exists(backup_dir)) {
     std::error_code ec;
@@ -211,26 +231,35 @@ bool PredictDataSync::Run(Deployer* deployer) {
     return false;
   }
 
-  the<ResourceResolver> resolver(
-      Service::instance().CreateResourceResolver(kPredictDbResourceType));
+  // Include configured databases even before their first local commit: a new
+  // installation may have only a remote snapshot to restore.
+  std::set<string> db_names;
+  the<Config> default_config(Config::Require("config")->Create("default"));
+  if (default_config) {
+    Switcher::ForEachSchemaListEntry(
+        default_config.get(), [&db_names](const string& schema_id) {
+          Schema schema(schema_id);
+          const auto db_name = GetUserPredictDbName(schema.config());
+          if (!db_name.empty())
+            db_names.insert(db_name);
+          return true;
+        });
+  }
 
-  int total_count = 0;
-  int failure_count = 0;
   for (fs::directory_iterator it(user_data_dir), end; it != end; ++it) {
     string name = it->path().filename().u8string();
     if (!fs::is_directory(it->path()))
       continue;
     if (name == "predict.userdb" || boost::ends_with(name, ".predict.userdb")) {
-      total_count++;
-      if (!SyncPredictDb(deployer, name)) {
-        failure_count++;
-      }
+      db_names.insert(name);
     }
   }
 
-  if (total_count == 0) {
-    LOG(INFO) << "no predict databases found.";
-    return true;
+  const size_t total_count = db_names.size();
+  size_t failure_count = 0;
+  for (const auto& name : db_names) {
+    if (!SyncPredictDb(deployer, name))
+      failure_count++;
   }
 
   if (failure_count > 0) {

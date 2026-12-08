@@ -95,10 +95,13 @@ class PredictEngine : public Class<PredictEngine, const Ticket&> {
                 bool enable_rule_prediction,
                 bool enable_scene_learning,
                 int max_context_commits,
-                UserRulePriority user_rule_priority);
+                UserRulePriority user_rule_priority,
+                int recent_learning_seconds = 7200,
+                Config* scene_config = nullptr);
   virtual ~PredictEngine();
 
   bool Predict(Context* ctx, const string& context_query);
+  void ConfigureScenes(Config* config);
   void Clear();
   void CreatePredictSegment(Context* ctx) const;
   an<Translation> Translate(const Segment& segment) const;
@@ -113,9 +116,7 @@ class PredictEngine : public Class<PredictEngine, const Ticket&> {
     return candidates_.size() ? candidates_.at(i) : string();
   }
   void UpdatePredict(const string& key, const string& word, bool todelete) {
-    if (level_db_) {
-      level_db_->UpdatePredict(key, word, todelete);
-    }
+    UpdatePredict(nullptr, key, word, todelete);
   }
   void UpdatePredict(Context* ctx,
                      const string& key,
@@ -135,6 +136,7 @@ class PredictEngine : public Class<PredictEngine, const Ticket&> {
                         vector<string>* merged,
                         set<string>* seen) const;
   vector<string> BuildLookupKeys(Context* ctx, const string& query) const;
+  vector<string> BuildTextQueries(Context* ctx, const string& query) const;
   vector<string> CollectRecentCommits(Context* ctx, size_t limit) const;
   string DetectScene(Context* ctx) const;
   string BuildSceneKey(const string& scene, const string& query) const;
@@ -152,6 +154,15 @@ class PredictEngine : public Class<PredictEngine, const Ticket&> {
   bool enable_scene_learning_;
   int max_context_commits_;
   UserRulePriority user_rule_priority_;
+  int recent_learning_seconds_;
+  map<string, vector<string>> scene_keywords_;
+  map<string, vector<string>> scene_client_apps_;
+  map<string, string> scene_options_;
+  vector<string> scene_priority_;
+  int scene_history_commits_ = 6;
+  bool scene_ascii_heuristic_ = true;
+  bool scene_detection_enabled_ = true;
+  bool scene_keyword_fallback_ = false;
   string query_;  // cache last query
   vector<string> candidates_;
 };
