@@ -5,6 +5,7 @@
 #include <sqlite3.h>
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstdio>
 #include <rime/config.h>
 #include <rime/resource.h>
@@ -43,7 +44,12 @@ int ReadVersion(sqlite3* db, const char* key) {
   int version = 0;
   if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK) {
     if (sqlite3_step(stmt) == SQLITE_ROW) {
-      version = std::atoi(ColumnText(stmt, 0).c_str());
+      const string text = ColumnText(stmt, 0);
+      const auto result =
+          std::from_chars(text.data(), text.data() + text.size(), version);
+      if (result.ec != std::errc() || result.ptr != text.data() + text.size()) {
+        version = 0;
+      }
     }
   }
   sqlite3_finalize(stmt);
