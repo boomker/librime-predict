@@ -839,7 +839,7 @@ PredictEngine::PredictEngine(an<PredictDb> level_db,
   ConfigureScenes(scene_config);
 }
 
-PredictEngine::~PredictEngine() {}
+PredictEngine::~PredictEngine() = default;
 
 bool PredictEngine::Predict(Context* ctx, const string& context_query) {
   if (!level_db_ && !fallback_db_ && !rule_engine_) {
@@ -1063,7 +1063,7 @@ an<Translation> PredictEngine::Translate(const Segment& segment) const {
   auto translation = New<FifoTranslation>();
   size_t end = segment.end;
   int i = 0;
-  for (auto predict : candidates_) {
+  for (const auto& predict : candidates_) {
     translation->Append(New<SimpleCandidate>("prediction", end, end, predict));
     i++;
     if (max_candidates_ > 0 && i >= max_candidates_)
@@ -1381,9 +1381,9 @@ bool PredictEngine::IsContextualRecord(const CommitRecord& record) const {
          record.type != "thru" && IsContextSnapshotSafeText(record.text);
 }
 
-PredictEngineComponent::PredictEngineComponent() {}
+PredictEngineComponent::PredictEngineComponent() = default;
 
-PredictEngineComponent::~PredictEngineComponent() {}
+PredictEngineComponent::~PredictEngineComponent() = default;
 
 PredictEngine* PredictEngineComponent::Create(const Ticket& ticket) {
   string level_db_name;
@@ -1491,7 +1491,9 @@ PredictEngine* PredictEngineComponent::Create(const Ticket& ticket) {
                              user_rule_priority, recent_learning_seconds,
                              ticket.schema ? ticket.schema->config() : nullptr);
   }
-  { LOG(ERROR) << "failed to load predict db: " << level_db_name; }
+  {
+    LOG(ERROR) << "failed to load predict db: " << level_db_name;
+  }
 
   return nullptr;
 }

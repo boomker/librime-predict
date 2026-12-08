@@ -14,7 +14,7 @@ PredictTranslator::PredictTranslator(const Ticket& ticket,
                                      an<PredictEngine> predict_engine)
     : Translator(ticket), predict_engine_(predict_engine) {}
 
-an<Translation> PredictTranslator::Query(const string& input,
+an<Translation> PredictTranslator::Query(const string& /*input*/,
                                          const Segment& segment) {
   if (!predict_engine_)
     return nullptr;
@@ -41,7 +41,7 @@ PredictTranslatorComponent::PredictTranslatorComponent(
     an<PredictEngineComponent> engine_factory)
     : engine_factory_(engine_factory) {}
 
-PredictTranslatorComponent::~PredictTranslatorComponent() {}
+PredictTranslatorComponent::~PredictTranslatorComponent() = default;
 
 PredictTranslator* PredictTranslatorComponent::Create(const Ticket& ticket) {
   return new PredictTranslator(ticket, engine_factory_->GetInstance(ticket));

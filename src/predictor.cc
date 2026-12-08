@@ -128,7 +128,7 @@ ProcessResult Predictor::ProcessKeyEvent(const KeyEvent& key_event) {
   return kNoop;
 }
 
-void Predictor::OnSelect(Context* ctx) {
+void Predictor::OnSelect(Context* /*ctx*/) {
   last_action_ = kSelect;
 }
 
@@ -353,7 +353,7 @@ PredictorComponent::PredictorComponent(
     an<PredictEngineComponent> engine_factory)
     : engine_factory_(engine_factory) {}
 
-PredictorComponent::~PredictorComponent() {}
+PredictorComponent::~PredictorComponent() = default;
 
 Predictor* PredictorComponent::Create(const Ticket& ticket) {
   return new Predictor(ticket, engine_factory_->GetInstance(ticket));

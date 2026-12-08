@@ -117,25 +117,25 @@ bool RuleTriggerEngine::LoadCalendar(const path& calendar_path) {
   }
 
   if (auto solar_terms = config.GetMap("solar_terms")) {
-    for (auto it = solar_terms->begin(); it != solar_terms->end(); ++it) {
-      if (!IsCalendarDate(it->first, false)) {
-        LOG(WARNING) << "invalid solar-term date: " << it->first;
+    for (const auto& item : *solar_terms) {
+      if (!IsCalendarDate(item.first, false)) {
+        LOG(WARNING) << "invalid solar-term date: " << item.first;
         continue;
       }
-      if (auto value = As<ConfigValue>(it->second)) {
-        solar_terms_[it->first] = value->str();
+      if (auto value = As<ConfigValue>(item.second)) {
+        solar_terms_[item.first] = value->str();
       }
     }
   }
 
   if (auto holidays = config.GetMap("holidays")) {
-    for (auto it = holidays->begin(); it != holidays->end(); ++it) {
-      if (!IsCalendarDate(it->first, true)) {
-        LOG(WARNING) << "invalid holiday date: " << it->first;
+    for (const auto& item : *holidays) {
+      if (!IsCalendarDate(item.first, true)) {
+        LOG(WARNING) << "invalid holiday date: " << item.first;
         continue;
       }
       vector<string> tags;
-      auto list = As<ConfigList>(it->second);
+      auto list = As<ConfigList>(item.second);
       if (!list)
         continue;
       for (size_t i = 0; i < list->size(); ++i) {
@@ -143,7 +143,7 @@ bool RuleTriggerEngine::LoadCalendar(const path& calendar_path) {
           tags.push_back(value->str());
         }
       }
-      holidays_[it->first] = std::move(tags);
+      holidays_[item.first] = std::move(tags);
     }
   }
   if (auto recurring = config.GetMap("recurring_holidays")) {
