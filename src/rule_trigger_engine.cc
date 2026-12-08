@@ -1,7 +1,10 @@
 #include "rule_trigger_engine.h"
 
+#include "predict_defaults.h"
+
 #include <sqlite3.h>
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <rime/config.h>
 #include <rime/resource.h>
@@ -9,197 +12,23 @@
 
 namespace rime {
 
+int ParseMonthDay(const string& month_day);
+
 namespace {
 
-constexpr int kTriggerRulesVersion = 3;
-
-const vector<TriggerRule>& builtin_rules() {
-  static const vector<TriggerRule> kRules = {
-      // ========== Time-based rules ==========
-      {"今天", 6, 12, -1, "", "早上", 10, false},
-      {"今天", 6, 12, -1, "", "上午", 9, false},
-      {"今天", 12, 14, -1, "", "中午", 10, false},
-      {"今天", 12, 14, -1, "", "午饭", 9, false},
-      {"今天", 14, 18, -1, "", "下午", 10, false},
-      {"今天", 18, 24, -1, "", "晚上", 10, false},
-      // ========== Holiday rules ==========
-      {"今天是", -1, -1, -1, "chinese_solar", "清明节", 10, false},
-      {"今天是", -1, -1, -1, "chinese_solar", "冬至", 10, false},
-      {"今天是", -1, -1, -1, "holiday", "五一", 10, false},
-      {"今天是", -1, -1, 0, "weekday_0", "星期天", 9, false},
-      {"今天是", -1, -1, 6, "weekday_6", "星期六", 9, false},
-      // ========== Scene: Office ==========
-      {"请查收", -1, -1, -1, "scene_office", "附件", 10, false},
-      {"请查收", -1, -1, -1, "scene_office", "谢谢", 9, false},
-      {"麻烦你", -1, -1, -1, "scene_office", "确认一下", 10, false},
-      {"麻烦你", -1, -1, -1, "scene_office", "尽快处理", 9, false},
-      // ========== Scene: Chat ==========
-      {"哈哈", -1, -1, -1, "scene_chat", "确实", 10, false},
-      {"哈哈", -1, -1, -1, "scene_chat", "太有意思了", 9, false},
-      {"晚安", -1, -1, -1, "scene_chat", "好梦", 10, false},
-      {"晚安", -1, -1, -1, "scene_chat", "早点休息", 9, false},
-      // ========== Scene: Programming ==========
-      {"这个函数", -1, -1, -1, "scene_programming", "返回值", 9, false},
-      {"这个函数", -1, -1, -1, "scene_programming", "需要重构", 10, false},
-      {"这个接口", -1, -1, -1, "scene_programming", "需要联调", 10, false},
-      {"这个接口", -1, -1, -1, "scene_programming", "返回的数据", 9, false},
-      // ========== Sentence Pattern: 希望你 X ==========
-      {"希望你", -1, -1, -1, "", "一切顺利", 10, false},
-      {"希望你", -1, -1, -1, "", "身体健康", 9, false},
-      {"希望你", -1, -1, -1, "", "开心快乐", 8, false},
-      {"希望你", -1, -1, -1, "", "早日康复", 7, false},
-      // ========== Sentence Pattern: 不好意思 X ==========
-      {"不好意思", -1, -1, -1, "", "打扰了", 10, false},
-      {"不好意思", -1, -1, -1, "", "麻烦你", 9, false},
-      {"不好意思", -1, -1, -1, "", "迟到了", 8, false},
-      {"不好意思", -1, -1, -1, "", "占用了您的时间", 7, false},
-      // ========== Sentence Pattern: 请问 X ==========
-      {"请问", -1, -1, -1, "", "一下", 10, false},
-      {"请问", -1, -1, -1, "", "能否", 9, false},
-      {"请问", -1, -1, -1, "", "是否", 8, false},
-      {"请问", -1, -1, -1, "", "贵姓", 7, false},
-      // ========== Sentence Pattern: 需要 X ==========
-      {"需要", -1, -1, -1, "", "帮忙", 10, false},
-      {"需要", -1, -1, -1, "", "确认", 9, false},
-      {"需要", -1, -1, -1, "", "提交", 8, false},
-      {"需要", -1, -1, -1, "", "审批", 7, false},
-      // ========== Semantic: Person/Relation ==========
-      {"妈妈", -1, -1, -1, "", "节日快乐", 9, false},
-      {"妈妈", -1, -1, -1, "", "身体健康", 8, false},
-      {"爸爸", -1, -1, -1, "", "辛苦了", 10, false},
-      {"爸爸", -1, -1, -1, "", "注意身体", 9, false},
-      {"老师", -1, -1, -1, "", "您辛苦了", 10, false},
-      // ========== Semantic: Place/Travel ==========
-      {"北京", -1, -1, -1, "", "出差", 10, false},
-      {"北京", -1, -1, -1, "", "旅游", 9, false},
-      // ========== Semantic: Number + Measure Word ==========
-      {"一个", -1, -1, -1, "", "月", 10, false},
-      {"三个", -1, -1, -1, "", "人", 8, false},
-      {"三个", -1, -1, -1, "", "小时", 10, false},
-      {"一个", -1, -1, -1, "", "星期", 9, false},
-      {"三个", -1, -1, -1, "", "方案", 7, false},
-      {"五个", -1, -1, -1, "", "工作日", 10, false},
-      // ========== Dialogue Structure: Question Endings ==========
-      // {"吗", -1, -1, -1, "", "是的", 10, false},
-      // {"吗", -1, -1, -1, "", "对", 9, false},
-      // {"吗", -1, -1, -1, "", "没有", 8, false},
-      // {"吗", -1, -1, -1, "", "不一定", 7, false},
-      // {"吗", -1, -1, -1, "", "可以", 6, false},
-      // {"呢", -1, -1, -1, "", "是的", 10, false},
-      // {"呢", -1, -1, -1, "", "还好", 9, false},
-      // {"呢", -1, -1, -1, "", "在呢", 8, false},
-      // {"吧", -1, -1, -1, "", "应该是吧", 10, false},
-      // {"吧", -1, -1, -1, "", "可能吧", 9, false},
-      // ========== Dialogue Structure: Exclamation/Complaint ==========
-      {"真的", -1, -1, -1, "", "吗", 10, false},
-      {"真的", -1, -1, -1, "", "啊", 9, false},
-      {"太", -1, -1, -1, "", "夸张了", 9, false},
-      {"好烦", -1, -1, -1, "", "啊", 10, false},
-      {"好烦", -1, -1, -1, "", "呀", 9, false},
-      // ========== Dialogue Structure: List Patterns ==========
-      // {"第一", -1, -1, -1, "", "第二", 10, false},
-      // {"第一", -1, -1, -1, "", "其次", 9, false},
-      // {"首先", -1, -1, -1, "", "其次", 10, false},
-      // {"首先", -1, -1, -1, "", "再次", 9, false},
-      // {"一是", -1, -1, -1, "", "二是", 10, false},
-      // {"一是", -1, -1, -1, "", "另外", 9, false},
-      // ========== Dialogue Structure: Transition Words ==========
-      // {"但是", -1, -1, -1, "", "还是", 10, false},
-      // {"但是", -1, -1, -1, "", "仍然", 9, false},
-      // {"不过", -1, -1, -1, "", "还是", 10, false},
-      // {"不过", -1, -1, -1, "", "然而", 9, false},
-      // {"然而", -1, -1, -1, "", "依然", 10, false},
-      // {"虽然", -1, -1, -1, "", "但是", 10, false},
-      // ========== Geographic/Weather Context ==========
-      {"天气", -1, -1, -1, "", "晴", 10, false},
-      {"天气", -1, -1, -1, "", "很好", 9, false},
-      {"天气", -1, -1, -1, "", "很糟糕", 8, false},
-      {"温度", -1, -1, -1, "", "太高了", 9, false},
-      {"出门", -1, -1, -1, "", "要带伞", 10, false},
-      {"出门", -1, -1, -1, "", "穿外套", 9, false},
-      // ========== Format: Date Patterns ==========
-      // {"月", -1, -1, -1, "", "日", 10, false},
-      // {"月", -1, -1, -1, "", "号", 9, false},
-      // {"第", -1, -1, -1, "", "章", 10, false},
-      // {"第", -1, -1, -1, "", "节", 9, false},
-      // {"第", -1, -1, -1, "", "条", 8, false},
-      // {"第", -1, -1, -1, "", "页", 7, false},
-      // ========== More Sentence Patterns ==========
-      {"谢谢", -1, -1, -1, "", "辛苦了", 8, false},
-      {"好的", -1, -1, -1, "", "没问题", 9, false},
-      {"好的", -1, -1, -1, "", "收到", 8, false},
-      {"没问题", -1, -1, -1, "", "好的", 9, false},
-      // ========== More Scene-based Rules ==========
-      // {"早上好", -1, -1, -1, "scene_chat", "早上好", 10, false},
-      // {"早上好", -1, -1, -1, "scene_office", "早", 10, false},
-      // {"明天见", -1, -1, -1, "scene_chat", "明天见", 10, false},
-      // {"明天见", -1, -1, -1, "scene_office", "好的", 9, false},
-      // {"收到", -1, -1, -1, "scene_office", "好的", 10, false},
-      // {"收到", -1, -1, -1, "scene_office", "明白", 9, false},
-  };
-  return kRules;
-}
-
-const map<string, vector<string>>& builtin_holidays() {
-  static const map<string, vector<string>> kHolidays = {
-      // ========== Chinese Holidays ==========
-      {"2026-01-01", {"元旦", "新年"}},
-      {"2026-02-16", {"除夕", "春节"}},
-      {"2026-02-17", {"春节", "新年", "假期"}},
-      {"2026-02-18", {"春节", "新年", "假期"}},
-      {"2026-04-04", {"清明节", "清明", "假期"}},
-      {"2026-04-05", {"清明节", "清明", "假期"}},
-      {"2026-04-06", {"清明节", "清明", "假期"}},
-      {"2026-05-01", {"劳动节", "五一", "假期"}},
-      {"2026-05-02", {"劳动节", "五一", "假期"}},
-      {"2026-05-03", {"劳动节", "五一", "假期"}},
-      {"2026-05-04", {"劳动节", "五一", "假期"}},
-      {"2026-05-05", {"劳动节", "五一", "假期"}},
-      {"2026-06-19", {"端午节", "端午"}},
-      {"2026-09-25", {"中秋节", "中秋", "团圆"}},
-      {"2026-10-01", {"国庆节", "十一", "假期"}},
-      {"2026-10-02", {"国庆节", "十一", "假期"}},
-      {"2026-10-03", {"国庆节", "十一", "假期"}},
-      {"2026-10-04", {"国庆节", "十一", "假期"}},
-      {"2026-10-05", {"国庆节", "十一", "假期"}},
-      {"2026-10-06", {"国庆节", "十一", "假期"}},
-      {"2026-10-07", {"国庆节", "十一", "假期"}},
-      // ========== International Holidays ==========
-      // Valentine's Day / 情人节 (Feb 14)
-      {"2026-02-14", {"情人节", "爱", "浪漫"}},
-      // April Fool's Day / 愚人节 (Apr 1)
-      {"2026-04-01", {"愚人节", "玩笑", "整蛊"}},
-      // Easter / 复活节 (varies, approximate Apr 5-11, 2026)
-      {"2026-04-05", {"复活节", " Easter"}},
-      {"2026-04-06", {"复活节", " Easter"}},
-      // Mother's Day / 母亲节 (May 10, second Sunday of May)
-      {"2026-05-10", {"母亲节", "妈妈", "感恩"}},
-      // Father's Day / 父亲节 (Jun 21, third Sunday of June)
-      {"2026-06-21", {"父亲节", "爸爸", "感恩"}},
-      // Halloween / 万圣节 (Oct 31)
-      {"2026-10-31", {"万圣节", "不给糖就捣蛋", "鬼节"}},
-      // Thanksgiving / 感恩节 (Nov 26, fourth Thursday of November)
-      {"2026-11-26", {"感恩节", "火鸡", "团圆"}},
-      // Christmas / 圣诞节 (Dec 25)
-      {"2026-12-25", {"圣诞节", "圣诞", "圣诞快乐"}},
-      // New Year's Eve / 跨年夜 (Dec 31)
-      {"2026-12-31", {"跨年夜", "新年", "除夕"}},
-  };
-  return kHolidays;
-}
-
-const map<string, string>& builtin_solar_terms() {
-  static const map<string, string> kSolarTerms = {
-      {"02-04", "立春"}, {"02-19", "雨水"}, {"03-06", "惊蛰"},
-      {"03-20", "春分"}, {"04-04", "清明"}, {"04-05", "清明"},
-      {"04-20", "谷雨"}, {"05-06", "立夏"}, {"05-21", "小满"},
-      {"06-06", "芒种"}, {"06-21", "夏至"}, {"07-07", "小暑"},
-      {"07-23", "大暑"}, {"08-07", "立秋"}, {"08-23", "处暑"},
-      {"09-08", "白露"}, {"09-23", "秋分"}, {"10-08", "寒露"},
-      {"10-23", "霜降"}, {"11-07", "立冬"}, {"11-22", "小雪"},
-      {"12-07", "大雪"}, {"12-22", "冬至"},
-  };
-  return kSolarTerms;
+bool IsCalendarDate(const string& date, bool require_year) {
+  if (!require_year && date.size() == 5)
+    return date[2] == '-' && ParseMonthDay(date) > 0;
+  if (date.size() != 10 || date[4] != '-' || date[7] != '-' ||
+      !std::all_of(date.begin(), date.begin() + 4,
+                   [](unsigned char ch) { return std::isdigit(ch); }) ||
+      ParseMonthDay(date.substr(5)) < 0)
+    return false;
+  const int year = std::stoi(date.substr(0, 4));
+  if (year < 1)
+    return false;
+  return date.substr(5) != "02-29" ||
+         (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
 }
 
 string ColumnText(sqlite3_stmt* stmt, int index) {
@@ -283,6 +112,10 @@ bool RuleTriggerEngine::LoadCalendar(const path& calendar_path) {
 
   if (auto solar_terms = config.GetMap("solar_terms")) {
     for (auto it = solar_terms->begin(); it != solar_terms->end(); ++it) {
+      if (!IsCalendarDate(it->first, false)) {
+        LOG(WARNING) << "invalid solar-term date: " << it->first;
+        continue;
+      }
       if (auto value = As<ConfigValue>(it->second)) {
         solar_terms_[it->first] = value->str();
       }
@@ -291,6 +124,10 @@ bool RuleTriggerEngine::LoadCalendar(const path& calendar_path) {
 
   if (auto holidays = config.GetMap("holidays")) {
     for (auto it = holidays->begin(); it != holidays->end(); ++it) {
+      if (!IsCalendarDate(it->first, true)) {
+        LOG(WARNING) << "invalid holiday date: " << it->first;
+        continue;
+      }
       vector<string> tags;
       auto list = As<ConfigList>(it->second);
       if (!list)
@@ -301,6 +138,23 @@ bool RuleTriggerEngine::LoadCalendar(const path& calendar_path) {
         }
       }
       holidays_[it->first] = std::move(tags);
+    }
+  }
+  if (auto recurring = config.GetMap("recurring_holidays")) {
+    for (const auto& item : *recurring) {
+      if (item.first.size() != 5 || !IsCalendarDate(item.first, false)) {
+        LOG(WARNING) << "invalid recurring holiday date: " << item.first;
+        continue;
+      }
+      if (auto list = As<ConfigList>(item.second)) {
+        vector<string> tags;
+        for (size_t i = 0; i < list->size(); ++i) {
+          auto value = list->GetValueAt(i);
+          if (value && !value->str().empty())
+            tags.push_back(value->str());
+        }
+        recurring_holidays_[item.first] = std::move(tags);
+      }
     }
   }
   return true;
@@ -430,9 +284,37 @@ void RuleTriggerEngine::LoadFromConfig(Config* config) {
   if (!config)
     return;
 
+  if (!config->GetBool(
+          "predictor/predict_trigger_rules/enable_calendar_prediction",
+          &calendar_prediction_enabled_))
+    config->GetBool("predict_trigger_rules/enable_calendar_prediction",
+                    &calendar_prediction_enabled_);
+
+  bool enable_builtin_rules = true;
+  if (!config->GetBool("predictor/predict_trigger_rules/enable_builtin_rules",
+                       &enable_builtin_rules))
+    config->GetBool("predict_trigger_rules/enable_builtin_rules",
+                    &enable_builtin_rules);
+  if (!enable_builtin_rules) {
+    rules_.erase(
+        std::remove_if(rules_.begin(), rules_.end(),
+                       [](const TriggerRule& rule) { return !rule.is_user; }),
+        rules_.end());
+  }
+  bool inherit_calendar = true;
+  if (!config->GetBool("predictor/predict_trigger_rules/inherit_calendar",
+                       &inherit_calendar))
+    config->GetBool("predict_trigger_rules/inherit_calendar",
+                    &inherit_calendar);
+  if (!inherit_calendar) {
+    solar_terms_.clear();
+    holidays_.clear();
+    recurring_holidays_.clear();
+  }
+
   path rules_root;
-  the<ResourceResolver> resolver(Service::instance().CreateResourceResolver(
-      {"userdb", "", ""}));
+  the<ResourceResolver> resolver(
+      Service::instance().CreateResourceResolver({"userdb", "", ""}));
   rules_root = resolver->ResolvePath("");
 
   // Try production path first: predictor/predict_trigger_rules (ConfigMap)
@@ -473,6 +355,32 @@ void RuleTriggerEngine::LoadFromConfig(Config* config) {
                    });
 }
 
+std::tm RuleTriggerEngine::LocalTime() const {
+  const std::time_t now = std::time(nullptr);
+  return *std::localtime(&now);
+}
+
+vector<string> RuleTriggerEngine::MatchCalendar(const string& query) const {
+  if (!calendar_prediction_enabled_ || query != builtin_calendar_trigger())
+    return {};
+
+  const auto now = LocalTime();
+  const auto& weekdays = builtin_weekdays();
+  if (now.tm_wday < 0 || now.tm_wday >= static_cast<int>(weekdays.size()))
+    return {};
+  vector<string> candidates{weekdays[now.tm_wday]};
+  const auto calendar = GetCalendarInfo(now);
+  const auto append = [&](const string& name) {
+    if (!name.empty() && std::find(candidates.begin(), candidates.end(),
+                                   name) == candidates.end())
+      candidates.push_back(name);
+  };
+  append(calendar.solar_term);
+  for (const auto& name : calendar.holidays)
+    append(name);
+  return candidates;
+}
+
 vector<string> RuleTriggerEngine::Match(const string& query,
                                         const string& scene,
                                         bool user_only) const {
@@ -480,8 +388,7 @@ vector<string> RuleTriggerEngine::Match(const string& query,
     return {};
   }
 
-  std::time_t now_time = std::time(nullptr);
-  std::tm now = *std::localtime(&now_time);
+  const std::tm now = LocalTime();
   set<string> tags = GetTodayTags(scene, now);
   vector<string> results;
   set<string> seen;
@@ -516,6 +423,7 @@ vector<string> RuleTriggerEngine::Match(const string& query,
 void RuleTriggerEngine::LoadBuiltinCalendarDefaults() {
   solar_terms_ = builtin_solar_terms();
   holidays_.clear();
+  recurring_holidays_ = builtin_recurring_holidays();
 }
 
 void RuleTriggerEngine::InitSchema(sqlite3* db) {
@@ -564,6 +472,16 @@ void RuleTriggerEngine::SeedBuiltinRules(sqlite3* db) {
                  "AND is_user=0",
                  nullptr, nullptr, nullptr);
   }
+  if (current_version < 4) {
+    // Replace only the old broad-tag builtins; retain all user-owned rules.
+    sqlite3_exec(
+        db,
+        "DELETE FROM trigger_rules WHERE is_user=0 AND trigger='今天是' "
+        "AND hour_min=-1 AND hour_max=-1 AND weekday=-1 AND "
+        "((tag='chinese_solar' AND candidate IN ('清明节','冬至')) "
+        "OR (tag='holiday' AND candidate='五一'))",
+        nullptr, nullptr, nullptr);
+  }
 
   sqlite3_stmt* stmt = nullptr;
   if (sqlite3_prepare_v2(
@@ -599,7 +517,6 @@ void RuleTriggerEngine::SeedBuiltinRules(sqlite3* db) {
 }
 
 void RuleTriggerEngine::SeedBuiltinHolidays(sqlite3* db) {
-  constexpr int kHolidaysVersion = 2;
   if (ReadVersion(db, "holidays_version") >= kHolidaysVersion) {
     return;
   }
@@ -676,29 +593,45 @@ void RuleTriggerEngine::ReloadRules(sqlite3* db) {
   sqlite3_finalize(stmt);
 }
 
+RuleTriggerEngine::CalendarInfo RuleTriggerEngine::GetCalendarInfo(
+    const std::tm& now) const {
+  CalendarInfo calendar;
+  char month_day[6] = {0};
+  std::snprintf(month_day, sizeof(month_day), "%02d-%02d", now.tm_mon + 1,
+                now.tm_mday);
+  char year_month_day[11] = {0};
+  std::snprintf(year_month_day, sizeof(year_month_day), "%04d-%02d-%02d",
+                now.tm_year + 1900, now.tm_mon + 1, now.tm_mday);
+  auto solar_term = solar_terms_.find(year_month_day);
+  if (solar_term == solar_terms_.end())
+    solar_term = solar_terms_.find(month_day);
+  if (solar_term != solar_terms_.end() && !solar_term->second.empty()) {
+    calendar.solar_term = solar_term->second;
+  }
+  auto recurring = recurring_holidays_.find(month_day);
+  if (recurring != recurring_holidays_.end() && !recurring->second.empty()) {
+    calendar.holidays = recurring->second;
+  }
+  auto holiday = holidays_.find(year_month_day);
+  if (holiday != holidays_.end()) {
+    calendar.holidays.insert(calendar.holidays.end(), holiday->second.begin(),
+                             holiday->second.end());
+  }
+  return calendar;
+}
+
 set<string> RuleTriggerEngine::GetTodayTags(const string& scene,
                                             const std::tm& now) const {
   set<string> tags;
   tags.insert("weekday_" + std::to_string(now.tm_wday));
   tags.insert("scene_" + (scene.empty() ? string("general") : scene));
-
-  char month_day[6] = {0};
-  std::snprintf(month_day, sizeof(month_day), "%02d-%02d", now.tm_mon + 1,
-                now.tm_mday);
-  auto solar_term = solar_terms_.find(month_day);
-  if (solar_term != solar_terms_.end()) {
-    tags.insert(solar_term->second);
+  const auto calendar = GetCalendarInfo(now);
+  if (!calendar.solar_term.empty()) {
+    tags.insert(calendar.solar_term);
     tags.insert("chinese_solar");
   }
-
-  char year_month_day[11] = {0};
-  std::snprintf(year_month_day, sizeof(year_month_day), "%04d-%02d-%02d",
-                now.tm_year + 1900, now.tm_mon + 1, now.tm_mday);
-  auto holiday = holidays_.find(year_month_day);
-  if (holiday != holidays_.end()) {
-    for (const auto& tag : holiday->second) {
-      tags.insert(tag);
-    }
+  if (!calendar.holidays.empty()) {
+    tags.insert(calendar.holidays.begin(), calendar.holidays.end());
     tags.insert("holiday");
   }
   return tags;
@@ -707,26 +640,19 @@ set<string> RuleTriggerEngine::GetTodayTags(const string& scene,
 // 解析 "MM-DD" 格式日期字符串，返回 MMDD 整数，如 "01-15" -> 115
 // 返回 -1 表示解析失败
 int ParseMonthDay(const string& month_day) {
-  if (month_day.empty()) {
+  if (month_day.size() != 5 || (month_day[2] != '-' && month_day[2] != '/') ||
+      !std::isdigit(static_cast<unsigned char>(month_day[0])) ||
+      !std::isdigit(static_cast<unsigned char>(month_day[1])) ||
+      !std::isdigit(static_cast<unsigned char>(month_day[3])) ||
+      !std::isdigit(static_cast<unsigned char>(month_day[4]))) {
     return -1;
   }
-  size_t dash_pos = month_day.find('-');
-  if (dash_pos == string::npos) {
-    dash_pos = month_day.find('/');
-  }
-  if (dash_pos == string::npos) {
+  const int month = std::stoi(month_day.substr(0, 2));
+  const int day = std::stoi(month_day.substr(3, 2));
+  static const int days[] = {31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  if (month < 1 || month > 12 || day < 1 || day > days[month - 1])
     return -1;
-  }
-  try {
-    int month = std::stoi(month_day.substr(0, dash_pos));
-    int day = std::stoi(month_day.substr(dash_pos + 1));
-    if (month < 1 || month > 12 || day < 1 || day > 31) {
-      return -1;
-    }
-    return month * 100 + day;
-  } catch (...) {
-    return -1;
-  }
+  return month * 100 + day;
 }
 
 bool RuleTriggerEngine::MatchRule(const TriggerRule& rule,
@@ -772,12 +698,13 @@ bool RuleTriggerEngine::MatchRule(const TriggerRule& rule,
   }
 
   // 4. month-day range 检查 (支持跨年范围)
-  if (!rule.month_day_start.empty() && !rule.month_day_end.empty()) {
+  if (!rule.month_day_start.empty() || !rule.month_day_end.empty()) {
     int current_md = (now.tm_mon + 1) * 100 + now.tm_mday;
     int start_md = ParseMonthDay(rule.month_day_start);
     int end_md = ParseMonthDay(rule.month_day_end);
-
-    if (start_md > 0 && end_md > 0) {
+    if (start_md < 0 || end_md < 0)
+      return false;
+    {
       bool in_range;
       if (start_md <= end_md) {
         // 正常范围，如 01-01 到 12-31
@@ -869,8 +796,8 @@ vector<TriggerRule> RuleTriggerEngine::ExpandTimeGreeting(
 
     // 验证时间范围
     if (hour_min >= 0 && hour_max >= 0 && hour_min >= hour_max) {
-      LOG(WARNING) << "time_greeting item has invalid hour range ("
-                   << hour_min << " >= " << hour_max << "), skipping";
+      LOG(WARNING) << "time_greeting item has invalid hour range (" << hour_min
+                   << " >= " << hour_max << "), skipping";
       continue;
     }
 
@@ -903,6 +830,8 @@ vector<TriggerRule> RuleTriggerEngine::ExpandHolidayGreeting(
   string candidate_template =
       ReadString(config, "candidate_template", "{holiday}快乐");
   string trigger_field = ReadString(config, "trigger", "");
+  const bool calendar_only =
+      ReadString(config, "calendar_only", "true") != "false";
 
   int current_priority = base_priority;
   for (size_t i = 0; i < holidays->size(); ++i) {
@@ -923,6 +852,8 @@ vector<TriggerRule> RuleTriggerEngine::ExpandHolidayGreeting(
     TriggerRule rule;
     rule.trigger = trigger;
     rule.candidate = candidate;
+    if (calendar_only)
+      rule.tag = holiday;
     rule.priority = current_priority--;
     rule.is_user = true;
     rules.push_back(std::move(rule));
@@ -937,8 +868,7 @@ vector<TriggerRule> RuleTriggerEngine::ExpandWeekdayReminder(
   vector<TriggerRule> rules;
   auto items = As<ConfigList>(config->Get("items"));
   if (!items) {
-    LOG(WARNING)
-        << "weekday_reminder template missing 'items' field, skipping";
+    LOG(WARNING) << "weekday_reminder template missing 'items' field, skipping";
     return rules;
   }
 

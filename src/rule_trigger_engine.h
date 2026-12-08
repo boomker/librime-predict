@@ -36,8 +36,8 @@ struct TriggerRule {
   // 新增字段
   MatchType match_type = MatchType::Exact;  // 匹配类型
   vector<string> scenes;                    // 场景白名单 (空=不限制)
-  string month_day_start;                   // 日期范围开始 "MM-DD" (空=不限制)
-  string month_day_end;                     // 日期范围结束 "MM-DD" (空=不限制)
+  string month_day_start;  // 日期范围开始 "MM-DD" (空=不限制)
+  string month_day_end;    // 日期范围结束 "MM-DD" (空=不限制)
 };
 
 // 模板展开器：接收配置和基础优先级，返回展开后的规则列表
@@ -51,10 +51,15 @@ using TemplateExpander =
 class RuleTriggerEngine {
  public:
   RuleTriggerEngine();
+  virtual ~RuleTriggerEngine() = default;
 
   bool LoadCalendar(const path& calendar_path);
   bool LoadFromDB(const path& db_path);
   void LoadFromConfig(Config* config);
+
+  // Date completions are generated directly from the local date and calendar,
+  // independently of phrase rules, learned records and static predictions.
+  vector<string> MatchCalendar(const string& query) const;
 
   // 匹配规则并返回候选列表
   // 冲突解决语义：当规则匹配结果中存在与当前 query 完全相同的 candidate 时，
@@ -66,6 +71,13 @@ class RuleTriggerEngine {
                        bool user_only = false) const;
 
  protected:
+  struct CalendarInfo {
+    string solar_term;
+    vector<string> holidays;
+  };
+
+  virtual std::tm LocalTime() const;
+  CalendarInfo GetCalendarInfo(const std::tm& now) const;
   void LoadBuiltinCalendarDefaults();
   void InitSchema(sqlite3* db);
   void SeedBuiltinRules(sqlite3* db);
@@ -96,7 +108,7 @@ class RuleTriggerEngine {
                                                 int base_priority);
 
   // holiday_greeting: 节日问候模板
-  //   参数: holidays, candidate_template (默认 "{holiday}快乐"), trigger (可选)
+  //   参数: holidays, candidate_template, trigger, calendar_only (默认 true)
   //   base_priority: 默认 100
   //   trigger 语义: 为空时默认用 holiday 名，非空时对所有 holiday 复用该
   //   trigger
@@ -113,8 +125,10 @@ class RuleTriggerEngine {
 
   map<string, string> solar_terms_;
   map<string, vector<string>> holidays_;
+  map<string, vector<string>> recurring_holidays_;
   vector<TriggerRule> rules_;
   map<string, TemplateExpander> template_registry_;
+  bool calendar_prediction_enabled_ = true;
 };
 
 }  // namespace rime
